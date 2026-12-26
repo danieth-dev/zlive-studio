@@ -8,8 +8,9 @@ use zlive_audio::{AudioAppInfo, AudioDeviceInfo, AudioEngine};
 use zlive_capture::{DisplayInfo, WindowInfo, probe_image_dimensions};
 use zlive_core::{
     AudioChannelConfig, AudioFilterConfig, AudioSourceKind, CanvasKind, CropRect,
-    DestinationConfig, EngineTelemetry, Layer, PlatformKind, RecordMode, Scene, SourceKind,
-    StudioConfig, TransitionKind, UndoStack, VideoCodec, ViewportMode,
+    DestinationConfig, EngineTelemetry, HotkeyAction, HotkeyBinding, HotkeysConfig, Layer,
+    PlatformKind, RecordMode, Scene, SourceKind, StudioConfig, TransitionKind, UndoStack,
+    VideoCodec, ViewportMode,
 };
 use zlive_encode::{RecordingStats, ReplayBufferStats};
 use zlive_stream::{
@@ -28,6 +29,7 @@ use crate::theme;
 pub struct UiSignals {
     pub config_dirty: bool,
     pub audio_channels_dirty: bool,
+    pub hotkeys_dirty: bool,
     pub scene_switched_fade_ms: Option<u32>,
     pub refresh_capture_sources: bool,
     pub refresh_audio_apps: bool,
@@ -61,10 +63,17 @@ pub enum SettingsTab {
     Audio,
     Stream,
     Recording,
+    Hotkeys,
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 4] = [Self::General, Self::Audio, Self::Stream, Self::Recording];
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Audio,
+        Self::Stream,
+        Self::Recording,
+        Self::Hotkeys,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -72,6 +81,7 @@ impl SettingsTab {
             Self::Audio => "Audio",
             Self::Stream => "Emisión",
             Self::Recording => "Grabación",
+            Self::Hotkeys => "Atajos",
         }
     }
 
@@ -81,6 +91,7 @@ impl SettingsTab {
             Self::Audio => IconKind::Mic,
             Self::Stream => IconKind::Broadcast,
             Self::Recording => IconKind::RecordDot,
+            Self::Hotkeys => IconKind::Sliders,
         }
     }
 }
@@ -100,6 +111,7 @@ pub struct StudioUiState {
     pub audio_app_search: String,
     pub editing_audio_fx_id: Option<String>,
     pub editing_dest_id: Option<String>,
+    pub capturing_hotkey: Option<HotkeyAction>,
     pub show_close_confirm: bool,
     pub status_banner: Option<String>,
     pub canvas_interaction: CanvasInteractionState,
@@ -130,6 +142,7 @@ impl Default for StudioUiState {
             audio_app_search: String::new(),
             editing_audio_fx_id: None,
             editing_dest_id: None,
+            capturing_hotkey: None,
             show_close_confirm: false,
             status_banner: None,
             canvas_interaction: CanvasInteractionState::default(),
@@ -4873,6 +4886,192 @@ impl StudioUiState {
                                             .changed();
                                     });
                             }
+                            SettingsTab::Hotkeys => {
+                                ui.label(theme::semibold(
+                                    "Atajos Globales (funcionan en pantalla completa)",
+                                    13.5,
+                                    theme::TEXT_PRIMARY,
+                                ));
+                                ui.add_space(4.0);
+
+                                // Live key capture when user clicked "Asignar"
+                                if let Some(target_action) = self.capturing_hotkey {
+                                    let captured = ui.input(|i| {
+                                        for ev in &i.events {
+                                            if let egui::Event::Key {
+                                                key,
+                                                pressed: true,
+                                                modifiers,
+                                                ..
+                                            } = ev
+                                            {
+                                                if *key == egui::Key::Escape {
+                                                    return Some(None);
+                                                }
+                                                if let Some(vk) = egui_key_to_vk(*key) {
+                                                    return Some(Some(HotkeyBinding {
+                                                        ctrl: modifiers.ctrl || modifiers.command,
+                                                        alt: modifiers.alt,
+                                                        shift: modifiers.shift,
+                                                        vk,
+                                                    }));
+                                                }
+                                            }
+                                        }
+                                        None
+                                    });
+                                    if let Some(res) = captured {
+                                        if let Some(binding) = res {
+                                            config.hotkeys.set(target_action, Some(binding));
+                                            changed = true;
+                                            signals.hotkeys_dirty = true;
+                                        }
+                                        self.capturing_hotkey = None;
+                                    }
+                                }
+
+                                egui::Frame::new()
+                                    .fill(theme::BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        if ui
+                                            .checkbox(
+                                                &mut config.hotkeys.enabled,
+                                                "Activar atajos globales de Windows (seguros con anti-cheat)",
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                            signals.hotkeys_dirty = true;
+                                        }
+                                        if ui
+                                            .checkbox(
+                                                &mut config.hotkeys.sound_feedback,
+                                                "Tono sutil de confirmación al guardar Clip o silenciar Micrófono",
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    });
+
+                                ui.add_space(5.0);
+                                egui::Frame::new()
+                                    .fill(theme::BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 5.0;
+                                        for action in HotkeyAction::ALL {
+                                            let is_capturing =
+                                                self.capturing_hotkey == Some(action);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(action.label())
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_PRIMARY),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        if ui
+                                                            .small_button("Limpiar")
+                                                            .on_hover_text("Desactivar este atajo")
+                                                            .clicked()
+                                                        {
+                                                            config.hotkeys.set(action, None);
+                                                            if is_capturing {
+                                                                self.capturing_hotkey = None;
+                                                            }
+                                                            changed = true;
+                                                            signals.hotkeys_dirty = true;
+                                                        }
+                                                        let assign_btn = egui::Button::new(
+                                                            theme::semibold(
+                                                                if is_capturing {
+                                                                    "Pulsa teclas... (Esc)"
+                                                                } else {
+                                                                    "Asignar"
+                                                                },
+                                                                10.5,
+                                                                if is_capturing {
+                                                                    Color32::WHITE
+                                                                } else {
+                                                                    theme::TEXT_PRIMARY
+                                                                },
+                                                            ),
+                                                        )
+                                                        .fill(if is_capturing {
+                                                            theme::ACCENT
+                                                        } else {
+                                                            theme::BG_CARD
+                                                        })
+                                                        .stroke(Stroke::new(
+                                                            1.0,
+                                                            if is_capturing {
+                                                                theme::ACCENT_HOVER
+                                                            } else {
+                                                                theme::BORDER_STRONG
+                                                            },
+                                                        ));
+                                                        if ui.add(assign_btn).clicked() {
+                                                            self.capturing_hotkey = if is_capturing
+                                                            {
+                                                                None
+                                                            } else {
+                                                                Some(action)
+                                                            };
+                                                        }
+                                                        let cur_txt = config
+                                                            .hotkeys
+                                                            .get(action)
+                                                            .map(|b| b.display_label())
+                                                            .unwrap_or_else(|| {
+                                                                "Sin asignar".to_string()
+                                                            });
+                                                        egui::Frame::new()
+                                                            .fill(theme::BG_CANVAS)
+                                                            .stroke(Stroke::new(
+                                                                1.0,
+                                                                theme::BORDER_SUBTLE,
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(4))
+                                                            .inner_margin(Margin::symmetric(6, 2))
+                                                            .show(ui, |ui| {
+                                                                ui.label(theme::mono(
+                                                                    cur_txt,
+                                                                    10.5,
+                                                                    if config
+                                                                        .hotkeys
+                                                                        .get(action)
+                                                                        .is_some()
+                                                                    {
+                                                                        theme::ACCENT_TEXT
+                                                                    } else {
+                                                                        theme::TEXT_MUTED
+                                                                    },
+                                                                ));
+                                                            });
+                                                    },
+                                                );
+                                            });
+                                        }
+                                    });
+
+                                ui.add_space(5.0);
+                                if ui.button("Restablecer atajos por defecto").clicked() {
+                                    config.hotkeys = HotkeysConfig::default();
+                                    self.capturing_hotkey = None;
+                                    changed = true;
+                                    signals.hotkeys_dirty = true;
+                                }
+                            }
                         }
                     });
                 });
@@ -5053,6 +5252,68 @@ fn draw_control_cta_with_icon_color(
         sub_col,
     );
     resp
+}
+
+fn egui_key_to_vk(key: egui::Key) -> Option<u32> {
+    use egui::Key;
+    Some(match key {
+        Key::A => 0x41,
+        Key::B => 0x42,
+        Key::C => 0x43,
+        Key::D => 0x44,
+        Key::E => 0x45,
+        Key::F => 0x46,
+        Key::G => 0x47,
+        Key::H => 0x48,
+        Key::I => 0x49,
+        Key::J => 0x4A,
+        Key::K => 0x4B,
+        Key::L => 0x4C,
+        Key::M => 0x4D,
+        Key::N => 0x4E,
+        Key::O => 0x4F,
+        Key::P => 0x50,
+        Key::Q => 0x51,
+        Key::R => 0x52,
+        Key::S => 0x53,
+        Key::T => 0x54,
+        Key::U => 0x55,
+        Key::V => 0x56,
+        Key::W => 0x57,
+        Key::X => 0x58,
+        Key::Y => 0x59,
+        Key::Z => 0x5A,
+        Key::Num0 => 0x30,
+        Key::Num1 => 0x31,
+        Key::Num2 => 0x32,
+        Key::Num3 => 0x33,
+        Key::Num4 => 0x34,
+        Key::Num5 => 0x35,
+        Key::Num6 => 0x36,
+        Key::Num7 => 0x37,
+        Key::Num8 => 0x38,
+        Key::Num9 => 0x39,
+        Key::F1 => 0x70,
+        Key::F2 => 0x71,
+        Key::F3 => 0x72,
+        Key::F4 => 0x73,
+        Key::F5 => 0x74,
+        Key::F6 => 0x75,
+        Key::F7 => 0x76,
+        Key::F8 => 0x77,
+        Key::F9 => 0x78,
+        Key::F10 => 0x79,
+        Key::F11 => 0x7A,
+        Key::F12 => 0x7B,
+        Key::Space => 0x20,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::End => 0x23,
+        Key::Home => 0x24,
+        Key::Insert => 0x2D,
+        Key::Delete => 0x2E,
+        _ => return None,
+    })
 }
 
 fn with_crimson_slider(

@@ -686,6 +686,197 @@ impl Default for RecordEncoderConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HotkeyAction {
+    SaveClip,
+    ToggleMuteMic,
+    ToggleRecording,
+    ToggleStreaming,
+    NextScene,
+    ToggleReplayBuffer,
+}
+
+impl HotkeyAction {
+    pub const ALL: [Self; 6] = [
+        Self::SaveClip,
+        Self::ToggleMuteMic,
+        Self::ToggleRecording,
+        Self::ToggleStreaming,
+        Self::NextScene,
+        Self::ToggleReplayBuffer,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SaveClip => "Guardar Clip (Replay Buffer)",
+            Self::ToggleMuteMic => "Silenciar / Activar Micrófono",
+            Self::ToggleRecording => "Iniciar / Detener Grabación",
+            Self::ToggleStreaming => "Iniciar / Detener Directo",
+            Self::NextScene => "Cambiar a Siguiente Escena",
+            Self::ToggleReplayBuffer => "Activar / Detener Búfer",
+        }
+    }
+
+    pub const fn id(self) -> i32 {
+        match self {
+            Self::SaveClip => 1,
+            Self::ToggleMuteMic => 2,
+            Self::ToggleRecording => 3,
+            Self::ToggleStreaming => 4,
+            Self::NextScene => 5,
+            Self::ToggleReplayBuffer => 6,
+        }
+    }
+
+    pub const fn from_id(id: i32) -> Option<Self> {
+        match id {
+            1 => Some(Self::SaveClip),
+            2 => Some(Self::ToggleMuteMic),
+            3 => Some(Self::ToggleRecording),
+            4 => Some(Self::ToggleStreaming),
+            5 => Some(Self::NextScene),
+            6 => Some(Self::ToggleReplayBuffer),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// Win32 Virtual-Key code (e.g., `0x43` for `'C'`, `0x78` for `F9`).
+    pub vk: u32,
+}
+
+impl HotkeyBinding {
+    pub fn display_label(self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if self.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if self.alt {
+            parts.push("Alt".to_string());
+        }
+        if self.shift {
+            parts.push("Shift".to_string());
+        }
+        parts.push(vk_display_name(self.vk));
+        parts.join(" + ")
+    }
+}
+
+fn vk_display_name(vk: u32) -> String {
+    match vk {
+        0x30..=0x39 => format!("{}", (vk as u8) as char),
+        0x41..=0x5A => format!("{}", (vk as u8) as char),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        0x60..=0x69 => format!("Num{}", vk - 0x60),
+        0x20 => "Espacio".to_string(),
+        0x21 => "RePág".to_string(),
+        0x22 => "AvPág".to_string(),
+        0x23 => "Fin".to_string(),
+        0x24 => "Inicio".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Supr".to_string(),
+        _ => format!("VK_{vk:02X}"),
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeysConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub sound_feedback: bool,
+    #[serde(default)]
+    pub save_clip: Option<HotkeyBinding>,
+    #[serde(default)]
+    pub toggle_mute_mic: Option<HotkeyBinding>,
+    #[serde(default)]
+    pub toggle_recording: Option<HotkeyBinding>,
+    #[serde(default)]
+    pub toggle_streaming: Option<HotkeyBinding>,
+    #[serde(default)]
+    pub next_scene: Option<HotkeyBinding>,
+    #[serde(default)]
+    pub toggle_replay_buffer: Option<HotkeyBinding>,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sound_feedback: true,
+            save_clip: Some(HotkeyBinding {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                vk: 0x43, // C
+            }),
+            toggle_mute_mic: Some(HotkeyBinding {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                vk: 0x4D, // M
+            }),
+            toggle_recording: Some(HotkeyBinding {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                vk: 0x52, // R
+            }),
+            toggle_streaming: Some(HotkeyBinding {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                vk: 0x4C, // L
+            }),
+            next_scene: Some(HotkeyBinding {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                vk: 0x4E, // N
+            }),
+            toggle_replay_buffer: Some(HotkeyBinding {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                vk: 0x42, // B
+            }),
+        }
+    }
+}
+
+impl HotkeysConfig {
+    pub fn get(&self, action: HotkeyAction) -> Option<HotkeyBinding> {
+        match action {
+            HotkeyAction::SaveClip => self.save_clip,
+            HotkeyAction::ToggleMuteMic => self.toggle_mute_mic,
+            HotkeyAction::ToggleRecording => self.toggle_recording,
+            HotkeyAction::ToggleStreaming => self.toggle_streaming,
+            HotkeyAction::NextScene => self.next_scene,
+            HotkeyAction::ToggleReplayBuffer => self.toggle_replay_buffer,
+        }
+    }
+
+    pub fn set(&mut self, action: HotkeyAction, binding: Option<HotkeyBinding>) {
+        match action {
+            HotkeyAction::SaveClip => self.save_clip = binding,
+            HotkeyAction::ToggleMuteMic => self.toggle_mute_mic = binding,
+            HotkeyAction::ToggleRecording => self.toggle_recording = binding,
+            HotkeyAction::ToggleStreaming => self.toggle_streaming = binding,
+            HotkeyAction::NextScene => self.next_scene = binding,
+            HotkeyAction::ToggleReplayBuffer => self.toggle_replay_buffer = binding,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StudioConfig {
     pub version: u32,
@@ -700,6 +891,8 @@ pub struct StudioConfig {
     pub destinations: Vec<DestinationConfig>,
     pub stream_profile: StreamEncoderConfig,
     pub record_profile: RecordEncoderConfig,
+    #[serde(default)]
+    pub hotkeys: HotkeysConfig,
     #[serde(default)]
     pub window_state: Option<WindowState>,
     #[serde(default)]
@@ -816,6 +1009,7 @@ impl StudioConfig {
             destinations,
             stream_profile: StreamEncoderConfig::default(),
             record_profile: RecordEncoderConfig::default(),
+            hotkeys: HotkeysConfig::default(),
             window_state: None,
             dock_locked: false,
             dock_layout: None,

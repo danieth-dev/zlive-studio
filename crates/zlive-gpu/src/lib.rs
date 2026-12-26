@@ -1,6 +1,7 @@
 pub mod compositor;
 pub mod device;
 pub mod egui_painter;
+pub mod hotkeys;
 pub mod nv12;
 pub mod platform;
 
@@ -10,6 +11,7 @@ pub use egui_painter::{
     EguiD3D11Painter, OffscreenRenderTarget, SwapChainPresenter, TEXTURE_ID_HORIZONTAL,
     TEXTURE_ID_VERTICAL,
 };
+pub use hotkeys::{GlobalHotkeyManager, play_hotkey_cue};
 pub use nv12::{Nv12Converter, Nv12Surface};
 pub use platform::{
     SingleInstanceGuard, attach_parent_console, set_current_thread_background_priority,

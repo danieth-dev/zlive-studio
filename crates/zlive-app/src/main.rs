@@ -26,14 +26,14 @@ use zlive_audio::{
 };
 use zlive_capture::{CaptureManager, enumerate_displays};
 use zlive_core::{
-    CanvasKind, DestinationConfig, HORIZONTAL_HEIGHT, HORIZONTAL_WIDTH, PlatformKind, RecordMode,
-    StudioConfig, UndoStack, VERTICAL_HEIGHT, VERTICAL_WIDTH, WindowState, load_or_default,
-    log_file_path, logs_dir, save_atomic,
+    AudioSourceKind, CanvasKind, DestinationConfig, HORIZONTAL_HEIGHT, HORIZONTAL_WIDTH,
+    HotkeyAction, PlatformKind, RecordMode, StudioConfig, UndoStack, VERTICAL_HEIGHT,
+    VERTICAL_WIDTH, WindowState, load_or_default, log_file_path, logs_dir, save_atomic,
 };
 use zlive_gpu::{
-    Compositor, EguiD3D11Painter, GpuContext, Nv12Converter, Nv12Surface, OffscreenRenderTarget,
-    SingleInstanceGuard, SwapChainPresenter, attach_parent_console, enumerate_adapters,
-    query_process_ram_mb,
+    Compositor, EguiD3D11Painter, GlobalHotkeyManager, GpuContext, Nv12Converter, Nv12Surface,
+    OffscreenRenderTarget, SingleInstanceGuard, SwapChainPresenter, attach_parent_console,
+    enumerate_adapters, play_hotkey_cue, query_process_ram_mb,
 };
 use zlive_stream::mock_server::MockRtmpServer;
 
@@ -767,6 +767,7 @@ struct ZLiveApp {
     shared_handles: (usize, usize),
     engine: VideoEngineHandle,
     audio_engine: Arc<AudioEngine>,
+    hotkeys: GlobalHotkeyManager,
     audio_apps: Vec<AudioAppInfo>,
     microphones: Vec<AudioDeviceInfo>,
     config: StudioConfig,
@@ -812,6 +813,7 @@ impl ZLiveApp {
         ];
 
         let audio_engine = Arc::new(AudioEngine::start(config.audio_channels.clone()));
+        let hotkeys = GlobalHotkeyManager::start(config.hotkeys.clone());
         let audio_apps = enumerate_audio_apps();
         let microphones = enumerate_microphones();
 
@@ -830,6 +832,7 @@ impl ZLiveApp {
             shared_handles,
             engine,
             audio_engine,
+            hotkeys,
             audio_apps,
             microphones,
             ui_state: StudioUiState::from_config(&config),
@@ -931,6 +934,7 @@ impl ZLiveApp {
 
     fn render_ui_frame(&mut self) {
         self.last_ui_tick = Instant::now();
+        self.process_global_hotkeys();
         let snap = self.engine.snapshot();
         if let Some(msg) = snap.status_banner {
             self.ui_state.status_banner = Some(msg);
@@ -984,6 +988,94 @@ impl ZLiveApp {
         self.apply_ui_signals(signals);
     }
 
+    fn process_global_hotkeys(&mut self) {
+        let events = self.hotkeys.poll_events();
+        if events.is_empty() {
+            return;
+        }
+        let sound = self.config.hotkeys.sound_feedback;
+        for action in events {
+            match action {
+                HotkeyAction::SaveClip => {
+                    self.engine.send(EngineCommand::SaveReplayClip {
+                        output_dir: self.config.record_profile.output_dir.clone(),
+                    });
+                    if sound {
+                        play_hotkey_cue(true);
+                    }
+                }
+                HotkeyAction::ToggleMuteMic => {
+                    if let Some(mic) = self
+                        .config
+                        .audio_channels
+                        .iter_mut()
+                        .find(|c| matches!(c.kind, AudioSourceKind::Microphone { .. }))
+                    {
+                        mic.muted = !mic.muted;
+                        let muted_now = mic.muted;
+                        self.audio_engine.update_channels(&self.config.audio_channels);
+                        self.config_dirty_since = Some(Instant::now());
+                        self.ui_state.status_banner = Some(if muted_now {
+                            "Micrófono silenciado (atajo)".to_string()
+                        } else {
+                            "Micrófono activado (atajo)".to_string()
+                        });
+                        if sound {
+                            play_hotkey_cue(!muted_now);
+                        }
+                    }
+                }
+                HotkeyAction::ToggleRecording => {
+                    self.engine.send(EngineCommand::ToggleRecording {
+                        config: Box::new(self.config.clone()),
+                    });
+                    if sound {
+                        play_hotkey_cue(true);
+                    }
+                }
+                HotkeyAction::ToggleStreaming => {
+                    self.engine.send(EngineCommand::ToggleStreaming {
+                        config: Box::new(self.config.clone()),
+                    });
+                }
+                HotkeyAction::NextScene => {
+                    if self.config.scenes.len() >= 2 {
+                        let cur_idx = self
+                            .config
+                            .scenes
+                            .iter()
+                            .position(|s| s.id == self.config.active_scene_id)
+                            .unwrap_or(0);
+                        let next_idx = (cur_idx + 1) % self.config.scenes.len();
+                        let next_id = self.config.scenes[next_idx].id.clone();
+                        let next_name = self.config.scenes[next_idx].name.clone();
+                        self.config.active_scene_id = next_id;
+                        let layers = self.config.scenes[next_idx].layers.clone();
+                        self.engine.send(EngineCommand::TriggerFade {
+                            duration_ms: self.config.transition_ms,
+                        });
+                        self.engine.send(EngineCommand::UpdateScene {
+                            layers,
+                            fps: self.config.stream_profile.fps,
+                            game_mode: self.config.game_mode,
+                            viewport_mode: self.config.viewport_mode,
+                        });
+                        self.config_dirty_since = Some(Instant::now());
+                        self.ui_state.status_banner = Some(format!("Escena: {next_name}"));
+                    }
+                }
+                HotkeyAction::ToggleReplayBuffer => {
+                    self.engine.send(EngineCommand::ToggleReplayBuffer {
+                        config: Box::new(self.config.clone()),
+                    });
+                    if sound {
+                        play_hotkey_cue(true);
+                    }
+                }
+            }
+        }
+    }
+
     fn apply_ui_signals(&mut self, signals: studio_ui::UiSignals) {
         if signals.confirm_force_close {
             self.force_exit = true;
@@ -1004,6 +1096,9 @@ impl ZLiveApp {
         }
         if signals.audio_channels_dirty {
             self.audio_engine.update_channels(&self.config.audio_channels);
+        }
+        if signals.hotkeys_dirty {
+            self.hotkeys.update(self.config.hotkeys.clone());
         }
         if signals.toggle_recording {
             self.engine.send(EngineCommand::ToggleRecording {
@@ -1087,7 +1182,8 @@ impl ApplicationHandler for ZLiveApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                let snap = self.engine.snapshot();
+                self.process_global_hotkeys();
+        let snap = self.engine.snapshot();
                 if (snap.stream_stats.active || snap.recording_stats.active) && !self.force_exit {
                     self.ui_state.show_close_confirm = true;
                     if let Some(surface) = self.surface.as_ref() {
