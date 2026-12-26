@@ -1,4 +1,4 @@
-use egui::{CornerRadius, Margin, Pos2, Rect, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Margin, Pos2, Rect, Stroke, Vec2};
 use egui_dock::{
     DockState, LeafTranslations, NodeIndex, Style, TabContextMenuTranslations, Translations,
 };
@@ -95,65 +95,49 @@ pub fn load_dock_state(config: &StudioConfig) -> DockState<StudioPane> {
 pub fn obsidian_dock_style(egui_style: &egui::Style) -> Style {
     let mut style = Style::from_egui(egui_style);
 
-    style.dock_area_padding = Some(Margin::same(5));
-    style.main_surface_border_stroke = Stroke::new(1.0, theme::BORDER_SUBTLE);
-    style.main_surface_border_rounding = CornerRadius::same(6);
+    // Flat architectural Meld-style tiling: flush edges divided by crisp 1px hairlines,
+    // with zero browser-folder tab chrome while keeping full drag/resize/undock behavior.
+    style.dock_area_padding = Some(Margin::same(0));
+    style.main_surface_border_stroke = Stroke::NONE;
+    style.main_surface_border_rounding = CornerRadius::ZERO;
 
-    // Generous interactive separator hit width so resizing panes feels effortless like OBS.
-    style.separator.width = 3.0;
+    // 1px visible hairline divider, generous 7px hit zone so resizing panes stays effortless.
+    style.separator.width = 1.0;
     style.separator.extra_interact_width = 7.0;
-    style.separator.color_idle = theme::BG_CANVAS;
+    style.separator.color_idle = theme::BORDER_SUBTLE;
     style.separator.color_hovered = theme::ACCENT;
     style.separator.color_dragged = theme::ACCENT_HOVER;
 
     style.tab_bar.height = 28.0;
-    style.tab_bar.bg_fill = theme::BG_CARD;
-    style.tab_bar.hline_color = theme::BORDER_SUBTLE;
+    style.tab_bar.bg_fill = theme::BG_PANEL;
+    style.tab_bar.hline_color = Color32::TRANSPARENT;
     style.tab_bar.inner_margin = Margin::symmetric(6, 2);
-    style.tab_bar.corner_radius = CornerRadius {
-        nw: 6,
-        ne: 6,
-        sw: 0,
-        se: 0,
-    };
+    style.tab_bar.corner_radius = CornerRadius::ZERO;
 
     style.tab.tab_body.bg_fill = theme::BG_PANEL;
-    style.tab.tab_body.stroke = Stroke::new(1.0, theme::BORDER_SUBTLE);
-    style.tab.tab_body.corner_radius = CornerRadius {
-        nw: 0,
-        ne: 0,
-        sw: 6,
-        se: 6,
-    };
-    style.tab.tab_body.inner_margin = Margin::same(8);
+    style.tab.tab_body.stroke = Stroke::NONE;
+    style.tab.tab_body.corner_radius = CornerRadius::ZERO;
+    style.tab.tab_body.inner_margin = Margin::symmetric(10, 6);
 
     style.tab.active.bg_fill = theme::BG_PANEL;
-    style.tab.active.text_color = theme::TEXT_SECONDARY;
-    style.tab.active.outline_color = theme::BORDER_SUBTLE;
-    style.tab.active.corner_radius = CornerRadius {
-        nw: 5,
-        ne: 5,
-        sw: 0,
-        se: 0,
-    };
+    style.tab.active.text_color = theme::TEXT_PRIMARY;
+    style.tab.active.outline_color = Color32::TRANSPARENT;
+    style.tab.active.corner_radius = CornerRadius::ZERO;
 
     style.tab.focused.bg_fill = theme::BG_PANEL;
     style.tab.focused.text_color = theme::TEXT_PRIMARY;
-    style.tab.focused.outline_color = theme::BORDER_STRONG;
-    style.tab.focused.corner_radius = CornerRadius {
-        nw: 5,
-        ne: 5,
-        sw: 0,
-        se: 0,
-    };
+    style.tab.focused.outline_color = Color32::TRANSPARENT;
+    style.tab.focused.corner_radius = CornerRadius::ZERO;
 
-    style.tab.inactive.bg_fill = theme::BG_CARD;
+    style.tab.inactive.bg_fill = theme::BG_PANEL;
     style.tab.inactive.text_color = theme::TEXT_MUTED;
-    style.tab.inactive.outline_color = theme::BORDER_SUBTLE;
+    style.tab.inactive.outline_color = Color32::TRANSPARENT;
+    style.tab.inactive.corner_radius = CornerRadius::ZERO;
 
-    style.tab.hovered.bg_fill = theme::BG_ELEVATED;
+    style.tab.hovered.bg_fill = theme::BG_HOVER;
     style.tab.hovered.text_color = theme::TEXT_PRIMARY;
-    style.tab.hovered.outline_color = theme::BORDER_STRONG;
+    style.tab.hovered.outline_color = Color32::TRANSPARENT;
+    style.tab.hovered.corner_radius = CornerRadius::same(4);
 
     style.tab.active_with_kb_focus = style.tab.focused.clone();
     style.tab.focused_with_kb_focus = style.tab.focused.clone();
