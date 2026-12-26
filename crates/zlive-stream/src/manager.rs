@@ -512,12 +512,14 @@ impl MultistreamManager {
             self.video_seq_headers.insert(canvas, Arc::new(seq));
         }
 
-        let Some(flv_frame) = build_video_frame_from_annex_b(codec, pkt.is_keyframe, &pkt.annex_b)
+        let cts_ms = ((pkt.pts_100ns - pkt.dts_100ns) / 10_000).clamp(0, 0x007F_FFFF) as i32;
+        let Some(flv_frame) =
+            build_video_frame_from_annex_b(codec, pkt.is_keyframe, cts_ms, &pkt.annex_b)
         else {
             return;
         };
 
-        let ts_ms = (pkt.pts_100ns.max(0) / 10_000) as u32;
+        let ts_ms = (pkt.dts_100ns.max(0) / 10_000) as u32;
         let payload = Arc::new(flv_frame);
         let seq_header = self.video_seq_headers.get(&canvas).cloned();
 
@@ -874,7 +876,8 @@ mod tests {
                 CanvasKind::Horizontal,
                 &EncodedVideoPacket {
                     codec: VideoCodec::H264,
-                    pts_100ns: i * 166_667,
+                    pts_100ns: i * 166_667 + 333_334,
+                    dts_100ns: i * 166_667,
                     duration_100ns: 166_667,
                     is_keyframe: is_idr,
                     annex_b: if is_idr {
@@ -889,7 +892,8 @@ mod tests {
                 CanvasKind::Vertical,
                 &EncodedVideoPacket {
                     codec: VideoCodec::H264,
-                    pts_100ns: i * 166_667,
+                    pts_100ns: i * 166_667 + 333_334,
+                    dts_100ns: i * 166_667,
                     duration_100ns: 166_667,
                     is_keyframe: is_idr_v,
                     annex_b: if is_idr_v {
@@ -927,7 +931,8 @@ mod tests {
                 CanvasKind::Horizontal,
                 &EncodedVideoPacket {
                     codec: VideoCodec::H264,
-                    pts_100ns: frame_i * 166_667,
+                    pts_100ns: frame_i * 166_667 + 333_334,
+                    dts_100ns: frame_i * 166_667,
                     duration_100ns: 166_667,
                     is_keyframe: need_h || frame_i % 10 == 0,
                     annex_b: sample_h264_idr(),
@@ -937,7 +942,8 @@ mod tests {
                 CanvasKind::Vertical,
                 &EncodedVideoPacket {
                     codec: VideoCodec::H264,
-                    pts_100ns: frame_i * 166_667,
+                    pts_100ns: frame_i * 166_667 + 333_334,
+                    dts_100ns: frame_i * 166_667,
                     duration_100ns: 166_667,
                     is_keyframe: need_v || frame_i % 10 == 0,
                     annex_b: sample_h264_idr(),

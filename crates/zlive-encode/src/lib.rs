@@ -32,6 +32,7 @@ pub struct VideoEncoderConfig {
 pub struct EncodedVideoPacket {
     pub codec: VideoCodec,
     pub pts_100ns: i64,
+    pub dts_100ns: i64,
     pub duration_100ns: i64,
     pub is_keyframe: bool,
     /// Annex-B bitstream from NVENC/MFT.
@@ -86,16 +87,19 @@ impl HardwareVideoEncoder {
         pts_100ns: i64,
         duration_100ns: i64,
         force_idr: bool,
-    ) -> Result<Option<EncodedVideoPacket>> {
-        let res = match self {
-            Self::Nvenc(n) => n.encode_surface(surface, pts_100ns, force_idr),
-            Self::MediaFoundation(m) => m.encode_surface(gpu, surface, pts_100ns, force_idr),
-        }?;
-        Ok(res.map(|mut pkt| {
-            if duration_100ns > 0 {
+    ) -> Result<Vec<EncodedVideoPacket>> {
+        let mut pkts = match self {
+            Self::Nvenc(n) => n.encode_surface(surface, pts_100ns, force_idr)?,
+            Self::MediaFoundation(m) => m
+                .encode_surface(gpu, surface, pts_100ns, force_idr)?
+                .into_iter()
+                .collect(),
+        };
+        if duration_100ns > 0 {
+            for pkt in &mut pkts {
                 pkt.duration_100ns = duration_100ns;
             }
-            pkt
-        }))
+        }
+        Ok(pkts)
     }
 }

@@ -74,8 +74,8 @@ impl VideoEngineHandle {
         gpu: Arc<GpuContext>,
         compositor: Compositor,
         nv12_conv: Nv12Converter,
-        nv12_h: [Nv12Surface; 2],
-        nv12_v: [Nv12Surface; 2],
+        nv12_h: [Nv12Surface; 4],
+        nv12_v: [Nv12Surface; 4],
         audio_engine: Arc<AudioEngine>,
         initial_config: &StudioConfig,
     ) -> Self {
@@ -177,10 +177,10 @@ struct ActiveRecording {
 }
 
 impl ActiveRecording {
-    fn next_cfr_pts_and_dur(&self) -> (i64, i64) {
-        let fps = self.fps.max(1) as u128;
-        let pts = ((self.frame_index as u128 * 10_000_000) / fps) as i64;
-        let next_pts = (((self.frame_index + 1) as u128 * 10_000_000) / fps) as i64;
+    fn cfr_pts_and_dur(fps: u32, frame_index: u64) -> (i64, i64) {
+        let fps = fps.max(1) as u128;
+        let pts = ((frame_index as u128 * 10_000_000) / fps) as i64;
+        let next_pts = (((frame_index + 1) as u128 * 10_000_000) / fps) as i64;
         (pts, (next_pts - pts).max(1))
     }
 }
@@ -214,8 +214,8 @@ fn engine_thread_loop(
     gpu: Arc<GpuContext>,
     mut compositor: Compositor,
     nv12_conv: Nv12Converter,
-    nv12_h: [Nv12Surface; 2],
-    nv12_v: [Nv12Surface; 2],
+    nv12_h: [Nv12Surface; 4],
+    nv12_v: [Nv12Surface; 4],
     audio_engine: Arc<AudioEngine>,
     mut layers: Vec<Layer>,
     mut target_fps: u32,
@@ -376,12 +376,12 @@ fn engine_thread_loop(
             None
         };
 
-        // 2a. Stream Encoding (True-CFR integer clock + frame-counted aligned GOPs for 16:9 / 9:16)
-        let mut shared_h_stream_pkt = None;
+        // 2a. Stream Encoding (True-CFR integer clock + frame-counted aligned GOPs + 2 B-frames)
+        let mut shared_h_stream_pkts: Vec<zlive_encode::EncodedVideoPacket> = Vec::new();
         if let Some(st) = streaming.as_mut() {
             let (pts_100ns, duration_100ns) = st.next_cfr_pts_and_dur();
             let gop_idr = st.frame_index % st.gop_frames == 0;
-            let mut encoded_any = false;
+            let mut submitted_any = false;
 
             if let (Some(slot_h), Some(surf_h)) = (st.enc_h.as_mut(), h_surface) {
                 let reconnected = st.manager.take_keyframe_request(CanvasKind::Horizontal);
@@ -394,12 +394,13 @@ fn engine_thread_loop(
                     duration_100ns,
                     force_idr,
                 ) {
-                    Ok(Some(pkt)) => {
-                        encoded_any = true;
-                        st.manager.push_video(CanvasKind::Horizontal, &pkt);
-                        shared_h_stream_pkt = Some(pkt);
+                    Ok(pkts) => {
+                        submitted_any = true;
+                        for pkt in pkts {
+                            st.manager.push_video(CanvasKind::Horizontal, &pkt);
+                            shared_h_stream_pkts.push(pkt);
+                        }
                     }
-                    Ok(None) => {}
                     Err(err) => {
                         warn!("Horizontal stream NVENC error: {err:#}");
                         status_banner = Some(format!("Error encoder 16:9: {err}"));
@@ -419,11 +420,12 @@ fn engine_thread_loop(
                     duration_100ns,
                     force_idr,
                 ) {
-                    Ok(Some(pkt)) => {
-                        encoded_any = true;
-                        st.manager.push_video(CanvasKind::Vertical, &pkt);
+                    Ok(pkts) => {
+                        submitted_any = true;
+                        for pkt in pkts {
+                            st.manager.push_video(CanvasKind::Vertical, &pkt);
+                        }
                     }
-                    Ok(None) => {}
                     Err(err) => {
                         warn!("Vertical stream NVENC error: {err:#}");
                         status_banner = Some(format!("Error encoder 9:16: {err}"));
@@ -432,19 +434,22 @@ fn engine_thread_loop(
                 }
             }
 
-            if encoded_any {
+            if submitted_any {
                 st.frame_index += 1;
             }
         }
 
         // 2b. Recording Encoding (True CFR 60.000 fps Dedicated CQP or Shared Eco bitstream)
         if let Some(rec) = recording.as_mut() {
-            let (pts_100ns, duration_100ns) = rec.next_cfr_pts_and_dur();
             match &mut rec.video_source {
                 RecordingVideoSource::SharedFromStream => {
-                    if let Some(mut pkt) = shared_h_stream_pkt.take() {
-                        pkt.pts_100ns = pts_100ns;
-                        pkt.duration_100ns = duration_100ns;
+                    for mut pkt in shared_h_stream_pkts {
+                        let (rec_dts, rec_dur) =
+                            ActiveRecording::cfr_pts_and_dur(rec.fps, rec.frame_index);
+                        let cts = (pkt.pts_100ns - pkt.dts_100ns).max(0);
+                        pkt.dts_100ns = rec_dts;
+                        pkt.pts_100ns = rec_dts.saturating_add(cts);
+                        pkt.duration_100ns = rec_dur;
                         rec.frame_index += 1;
                         if !rec.writer.try_send_video(pkt) {
                             dropped_recording_total += 1;
@@ -458,6 +463,8 @@ fn engine_thread_loop(
                 }
                 RecordingVideoSource::Dedicated(encoder) => {
                     if let Some(surf_h) = h_surface {
+                        let (pts_100ns, duration_100ns) =
+                            ActiveRecording::cfr_pts_and_dur(rec.fps, rec.frame_index);
                         let force_idr =
                             rec.force_idr_next || (rec.frame_index % rec.gop_frames == 0);
                         rec.force_idr_next = false;
@@ -469,14 +476,15 @@ fn engine_thread_loop(
                             duration_100ns,
                             force_idr,
                         ) {
-                            Ok(Some(pkt)) => {
+                            Ok(pkts) => {
                                 rec.frame_index += 1;
-                                if !rec.writer.try_send_video(pkt) {
-                                    dropped_recording_total += 1;
-                                    rec.force_idr_next = true;
+                                for pkt in pkts {
+                                    if !rec.writer.try_send_video(pkt) {
+                                        dropped_recording_total += 1;
+                                        rec.force_idr_next = true;
+                                    }
                                 }
                             }
-                            Ok(None) => {}
                             Err(err) => {
                                 warn!("NVENC recording encode error: {err:#}");
                                 status_banner = Some(format!("Error encoder: {err}"));

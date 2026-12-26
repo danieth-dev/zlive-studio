@@ -13,11 +13,16 @@ use zlive_gpu::{GpuContext, Nv12Surface};
 
 use crate::{EncodedVideoPacket, RateControlMode, VideoEncoderConfig};
 
-const SURFACE_POOL_LEN: usize = 3;
+const SURFACE_POOL_LEN: usize = 4;
 
 struct SurfaceSlot {
     registered: NV_ENC_REGISTERED_PTR,
     surface_ptr: usize,
+    bitstream: NV_ENC_OUTPUT_PTR,
+}
+
+struct PendingNvencOutput {
+    mapped_resource: NV_ENC_INPUT_PTR,
     bitstream: NV_ENC_OUTPUT_PTR,
 }
 
@@ -31,10 +36,12 @@ pub struct NvencDx11Encoder {
     width: u32,
     height: u32,
     frame_duration_100ns: i64,
+    b_frames: u32,
     sequence_headers: Vec<u8>,
     frame_counter: u32,
     slots: Vec<SurfaceSlot>,
-    free_slots: VecDeque<usize>,
+    pending_outputs: VecDeque<PendingNvencOutput>,
+    submitted_pts: VecDeque<i64>,
 }
 
 // SAFETY: `NvencDx11Encoder` owns all registered NVENC resources and is driven from a single worker thread.
@@ -74,6 +81,10 @@ impl NvencDx11Encoder {
         let encoder = NonNull::new(encoder_raw)
             .ok_or_else(|| anyhow!("nvEncOpenEncodeSessionEx returned null handle"))?;
 
+        let b_frames = match cfg.rate_control {
+            RateControlMode::Cbr { .. } => 2,
+            RateControlMode::Cqp { .. } => 0,
+        };
         let mut instance = Self {
             _library: library,
             fns,
@@ -82,10 +93,12 @@ impl NvencDx11Encoder {
             width: (cfg.width & !1).max(2),
             height: (cfg.height & !1).max(2),
             frame_duration_100ns: 10_000_000 / cfg.fps.max(1) as i64,
+            b_frames,
             sequence_headers: Vec::new(),
             frame_counter: 0,
             slots: Vec::with_capacity(SURFACE_POOL_LEN),
-            free_slots: (0..SURFACE_POOL_LEN).collect(),
+            pending_outputs: VecDeque::with_capacity(SURFACE_POOL_LEN),
+            submitted_pts: VecDeque::with_capacity(SURFACE_POOL_LEN + 2),
         };
 
         instance.initialize_session(cfg)?;
@@ -94,6 +107,7 @@ impl NvencDx11Encoder {
             width = instance.width,
             height = instance.height,
             fps = cfg.fps,
+            b_frames = instance.b_frames,
             rate_control = ?cfg.rate_control,
             "Initialized zero-CUDA NVENC DX11 encoder"
         );
@@ -120,16 +134,9 @@ impl NvencDx11Encoder {
             VideoCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
             VideoCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
         };
-        let (preset_guid, tuning) = match cfg.rate_control {
-            RateControlMode::Cbr { .. } => {
-                (NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO_LOW_LATENCY)
-            }
-            RateControlMode::Cqp { .. } => {
-                // P5 (Slow / High Quality) runs strictly on dedicated NVENC silicon (0% CUDA)
-                // for noticeably sharper fast-motion gameplay clips.
-                (NV_ENC_PRESET_P5_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY)
-            }
-        };
+        // P5 (Slow / High Quality) runs strictly on dedicated NVENC silicon (0% CUDA)
+        // for both CBR streaming (with 2 B-frames) and CQP gameplay recording.
+        let (preset_guid, tuning) = (NV_ENC_PRESET_P5_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY);
 
         let get_preset_ex = self
             .fns
@@ -156,8 +163,9 @@ impl NvencDx11Encoder {
         enc_cfg.version = NV_ENC_CONFIG_VER;
         enc_cfg.profileGUID = profile_guid;
         enc_cfg.gopLength = gop_frames;
-        // 0 B-frames (`frameIntervalP = 1`) -> zero lookahead CUDA overhead & instant live seek/stream.
-        enc_cfg.frameIntervalP = 1;
+        // Live CBR streaming uses 2 B-frames (`frameIntervalP = 3`) for ~15-25% higher visual
+        // quality at the same bitrate across all platforms; CQP recording stays at 0 B-frames.
+        enc_cfg.frameIntervalP = (self.b_frames + 1) as i32;
 
         match cfg.rate_control {
             RateControlMode::Cbr { bitrate_kbps } => {
@@ -192,8 +200,10 @@ impl NvencDx11Encoder {
         // Keep CUDA lookahead off so gameplay 3D performance stays uncontended.
         enc_cfg.rcParams.bitfields =
             NV_ENC_RC_PARAMS::enableLookahead.insert(enc_cfg.rcParams.bitfields, 0);
-        enc_cfg.rcParams.bitfields =
-            NV_ENC_RC_PARAMS::zeroReorderDelay.insert(enc_cfg.rcParams.bitfields, 1);
+        enc_cfg.rcParams.bitfields = NV_ENC_RC_PARAMS::zeroReorderDelay.insert(
+            enc_cfg.rcParams.bitfields,
+            u32::from(self.b_frames == 0),
+        );
 
         // Configure explicit BT.709 Studio Range VUI tags + inline SPS/PPS on every IDR.
         // SAFETY: `codec_guid` determines which union variant matches `enc_cfg.encodeCodecConfig`.
@@ -266,7 +276,7 @@ impl NvencDx11Encoder {
         surface: &Nv12Surface,
         pts_100ns: i64,
         force_idr: bool,
-    ) -> Result<Option<EncodedVideoPacket>> {
+    ) -> Result<Vec<EncodedVideoPacket>> {
         let ptr_key = surface.texture().as_raw() as usize;
 
         let slot_idx = if let Some(idx) = self.slots.iter().position(|s| s.surface_ptr == ptr_key) {
@@ -301,7 +311,14 @@ impl NvencDx11Encoder {
         map_res.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         map_res.registeredResource = slot.registered;
 
-        // SAFETY: Maps registered DX11 NV12 texture for encoding, runs hardware encode, locks output, then unmaps.
+        // Shift input PTS by `+b_frames * frame_duration` so reordered output `pts >= dts >= 0`
+        // ALWAYS, guaranteeing non-negative FLV 24-bit CTS and ISO BMFF `ctts` offsets.
+        let base_pts = pts_100ns.max(0);
+        let reorder_offset = self.b_frames as i64 * self.frame_duration_100ns;
+        let shifted_pts = base_pts.saturating_add(reorder_offset);
+
+        // SAFETY: Maps registered DX11 NV12 texture for encoding, runs hardware encode, and drains
+        // all ready bitstreams in FIFO order (handling `NV_ENC_ERR_NEED_MORE_INPUT` for B-frames).
         unsafe {
             let st = map_fn(self.encoder.as_ptr(), &mut map_res);
             check_nvenc(st, self.encoder.as_ptr(), &self.fns, "nvEncMapInputResource")?;
@@ -313,7 +330,7 @@ impl NvencDx11Encoder {
             pic.inputPitch = self.width;
             pic.frameIdx = self.frame_counter;
             self.frame_counter = self.frame_counter.wrapping_add(1);
-            pic.inputTimeStamp = pts_100ns.max(0) as u64;
+            pic.inputTimeStamp = shifted_pts as u64;
             pic.inputDuration = self.frame_duration_100ns.max(1) as u64;
             pic.inputBuffer = map_res.mappedResource;
             pic.outputBitstream = slot.bitstream;
@@ -324,46 +341,74 @@ impl NvencDx11Encoder {
             }
 
             let enc_res = encode_fn(self.encoder.as_ptr(), &mut pic);
+            if enc_res == NV_ENC_ERR_NEED_MORE_INPUT {
+                self.submitted_pts.push_back(base_pts);
+                self.pending_outputs.push_back(PendingNvencOutput {
+                    mapped_resource: map_res.mappedResource,
+                    bitstream: slot.bitstream,
+                });
+                return Ok(Vec::new());
+            }
             if enc_res != NV_ENC_SUCCESS {
                 let _ = unmap_fn(self.encoder.as_ptr(), map_res.mappedResource);
                 check_nvenc(enc_res, self.encoder.as_ptr(), &self.fns, "nvEncEncodePicture")?;
             }
 
-            let mut lock_bs = NV_ENC_LOCK_BITSTREAM::ZERO;
-            lock_bs.version = NV_ENC_LOCK_BITSTREAM_VER;
-            lock_bs.outputBitstream = slot.bitstream;
+            self.submitted_pts.push_back(base_pts);
+            self.pending_outputs.push_back(PendingNvencOutput {
+                mapped_resource: map_res.mappedResource,
+                bitstream: slot.bitstream,
+            });
 
-            let lock_res = lock_bs_fn(self.encoder.as_ptr(), &mut lock_bs);
-            if lock_res != NV_ENC_SUCCESS {
-                let _ = unmap_fn(self.encoder.as_ptr(), map_res.mappedResource);
-                check_nvenc(lock_res, self.encoder.as_ptr(), &self.fns, "nvEncLockBitstream")?;
+            let mut out_packets = Vec::with_capacity(self.pending_outputs.len());
+            let mut to_unmap = Vec::with_capacity(self.pending_outputs.len());
+            while let Some(pending) = self.pending_outputs.pop_front() {
+                let mut lock_bs = NV_ENC_LOCK_BITSTREAM::ZERO;
+                lock_bs.version = NV_ENC_LOCK_BITSTREAM_VER;
+                lock_bs.outputBitstream = pending.bitstream;
+
+                let lock_res = lock_bs_fn(self.encoder.as_ptr(), &mut lock_bs);
+                if lock_res != NV_ENC_SUCCESS {
+                    let _ = unmap_fn(self.encoder.as_ptr(), pending.mapped_resource);
+                    for &res in &to_unmap {
+                        let _ = unmap_fn(self.encoder.as_ptr(), res);
+                    }
+                    check_nvenc(lock_res, self.encoder.as_ptr(), &self.fns, "nvEncLockBitstream")?;
+                }
+
+                let size = lock_bs.bitstreamSizeInBytes as usize;
+                let annex_b = if size > 0 && !lock_bs.bitstreamBufferPtr.is_null() {
+                    std::slice::from_raw_parts(lock_bs.bitstreamBufferPtr.cast::<u8>(), size)
+                        .to_vec()
+                } else {
+                    Vec::new()
+                };
+                let is_keyframe = matches!(
+                    lock_bs.pictureType,
+                    NV_ENC_PIC_TYPE_IDR | NV_ENC_PIC_TYPE_I
+                );
+                let out_dts = self.submitted_pts.pop_front().unwrap_or(base_pts);
+                let out_pts = (lock_bs.outputTimeStamp as i64).max(out_dts);
+
+                let _ = unlock_bs_fn(self.encoder.as_ptr(), pending.bitstream);
+                to_unmap.push(pending.mapped_resource);
+
+                if !annex_b.is_empty() {
+                    out_packets.push(EncodedVideoPacket {
+                        codec: self.codec,
+                        pts_100ns: out_pts,
+                        dts_100ns: out_dts,
+                        duration_100ns: self.frame_duration_100ns,
+                        is_keyframe,
+                        annex_b,
+                    });
+                }
+            }
+            for res in to_unmap {
+                let _ = unmap_fn(self.encoder.as_ptr(), res);
             }
 
-            let size = lock_bs.bitstreamSizeInBytes as usize;
-            let annex_b = if size > 0 && !lock_bs.bitstreamBufferPtr.is_null() {
-                std::slice::from_raw_parts(lock_bs.bitstreamBufferPtr.cast::<u8>(), size).to_vec()
-            } else {
-                Vec::new()
-            };
-            let is_keyframe = matches!(
-                lock_bs.pictureType,
-                NV_ENC_PIC_TYPE_IDR | NV_ENC_PIC_TYPE_I
-            );
-
-            let _ = unlock_bs_fn(self.encoder.as_ptr(), slot.bitstream);
-            let _ = unmap_fn(self.encoder.as_ptr(), map_res.mappedResource);
-
-            if annex_b.is_empty() {
-                return Ok(None);
-            }
-
-            Ok(Some(EncodedVideoPacket {
-                codec: self.codec,
-                pts_100ns,
-                duration_100ns: self.frame_duration_100ns,
-                is_keyframe,
-                annex_b,
-            }))
+            Ok(out_packets)
         }
     }
 
@@ -407,7 +452,6 @@ impl NvencDx11Encoder {
             }
         }
 
-        self.free_slots.pop_front();
         let idx = self.slots.len();
         self.slots.push(SurfaceSlot {
             registered: reg.registeredResource,
@@ -420,8 +464,36 @@ impl NvencDx11Encoder {
 
 impl Drop for NvencDx11Encoder {
     fn drop(&mut self) {
-        // SAFETY: Unregisters all resources, frees bitstream buffers, and destroys the NVENC session cleanly.
+        // SAFETY: Flushes any buffered B-frames with `NV_ENC_PIC_FLAG_EOS` so the NVIDIA driver
+        // never deadlocks on teardown, then unmaps, unregisters, frees bitstreams, and destroys.
         unsafe {
+            if !self.pending_outputs.is_empty() {
+                if let Some(encode_fn) = self.fns.nvEncEncodePicture {
+                    let mut eos = NV_ENC_PIC_PARAMS::ZERO;
+                    eos.version = NV_ENC_PIC_PARAMS_VER;
+                    eos.encodePicFlags = NV_ENC_PIC_FLAG_EOS.0;
+                    let _ = encode_fn(self.encoder.as_ptr(), &mut eos);
+                }
+                let mut to_unmap = Vec::with_capacity(self.pending_outputs.len());
+                while let Some(pending) = self.pending_outputs.pop_front() {
+                    if let (Some(lock_bs_fn), Some(unlock_bs_fn)) =
+                        (self.fns.nvEncLockBitstream, self.fns.nvEncUnlockBitstream)
+                    {
+                        let mut lock_bs = NV_ENC_LOCK_BITSTREAM::ZERO;
+                        lock_bs.version = NV_ENC_LOCK_BITSTREAM_VER;
+                        lock_bs.outputBitstream = pending.bitstream;
+                        if lock_bs_fn(self.encoder.as_ptr(), &mut lock_bs) == NV_ENC_SUCCESS {
+                            let _ = unlock_bs_fn(self.encoder.as_ptr(), pending.bitstream);
+                        }
+                    }
+                    to_unmap.push(pending.mapped_resource);
+                }
+                if let Some(unmap) = self.fns.nvEncUnmapInputResource {
+                    for res in to_unmap {
+                        let _ = unmap(self.encoder.as_ptr(), res);
+                    }
+                }
+            }
             for slot in &self.slots {
                 if let Some(unreg) = self.fns.nvEncUnregisterResource {
                     let _ = unreg(self.encoder.as_ptr(), slot.registered);
@@ -502,13 +574,29 @@ mod tests {
         let gpu = GpuContext::new(None).expect("create GpuContext");
         let mut comp = Compositor::new(&gpu).expect("Compositor");
         let conv = Nv12Converter::new(&gpu).expect("Nv12Converter");
-        let surf = Nv12Surface::new(gpu.device(), 1920, 1080).expect("NV12 surface");
+        let surfs = [
+            Nv12Surface::new(gpu.device(), 1920, 1080).expect("NV12 surface 0"),
+            Nv12Surface::new(gpu.device(), 1920, 1080).expect("NV12 surface 1"),
+            Nv12Surface::new(gpu.device(), 1920, 1080).expect("NV12 surface 2"),
+            Nv12Surface::new(gpu.device(), 1920, 1080).expect("NV12 surface 3"),
+        ];
         comp.render_canvas(&gpu, CanvasKind::Horizontal, &[]);
-        conv.convert(&gpu, comp.horizontal_srv(), &surf);
+        for s in &surfs {
+            conv.convert(&gpu, comp.horizontal_srv(), s);
+        }
 
-        for (codec, rc) in [
-            (VideoCodec::H264, RateControlMode::Cbr { bitrate_kbps: 6000 }),
-            (VideoCodec::Hevc, RateControlMode::Cqp { qp: 19 }),
+        for (codec, rc, expect_bframes) in [
+            (
+                VideoCodec::H264,
+                RateControlMode::Cbr { bitrate_kbps: 6000 },
+                true,
+            ),
+            (
+                VideoCodec::Hevc,
+                RateControlMode::Cbr { bitrate_kbps: 6000 },
+                true,
+            ),
+            (VideoCodec::Hevc, RateControlMode::Cqp { qp: 19 }, false),
         ] {
             let cfg = VideoEncoderConfig {
                 width: 1920,
@@ -520,34 +608,60 @@ mod tests {
             };
             let mut enc = NvencDx11Encoder::new(&gpu, &cfg).expect("NVENC DX11 init");
             let mut got_idr = false;
-            for f in 0..5 {
-                let pkt = enc
-                    .encode_surface(&surf, f * 166_667, f == 0)
-                    .expect("encode frame")
-                    .expect("zero-delay packet");
-                if f == 0 {
-                    assert!(pkt.is_keyframe, "frame 0 must be IDR");
-                    match codec {
-                        VideoCodec::H264 => {
-                            assert!(
-                                crate::nalu::build_avcc_from_annex_b(&pkt.annex_b).is_some(),
-                                "NVENC H.264 IDR must yield valid avcC"
-                            );
-                        }
-                        VideoCodec::Hevc => {
-                            assert!(
-                                crate::nalu::build_hvcc_from_annex_b(&pkt.annex_b).is_some(),
-                                "NVENC HEVC IDR must yield valid hvcC"
-                            );
+            let mut saw_positive_cts = false;
+            let mut total_pkts = 0usize;
+            let mut prev_dts = -1i64;
+            for f in 0..12i64 {
+                let pkts = enc
+                    .encode_surface(&surfs[(f as usize) % surfs.len()], f * 166_667, f == 0)
+                    .expect("encode frame");
+                for pkt in pkts {
+                    assert!(
+                        pkt.dts_100ns > prev_dts,
+                        "DTS must be strictly monotonic ({} <= {})",
+                        pkt.dts_100ns,
+                        prev_dts
+                    );
+                    assert!(
+                        pkt.pts_100ns >= pkt.dts_100ns,
+                        "PTS ({}) must be >= DTS ({})",
+                        pkt.pts_100ns,
+                        pkt.dts_100ns
+                    );
+                    prev_dts = pkt.dts_100ns;
+                    if pkt.pts_100ns > pkt.dts_100ns {
+                        saw_positive_cts = true;
+                    }
+                    if total_pkts == 0 {
+                        assert!(pkt.is_keyframe, "first emitted packet must be IDR");
+                        match codec {
+                            VideoCodec::H264 => {
+                                assert!(
+                                    crate::nalu::build_avcc_from_annex_b(&pkt.annex_b).is_some(),
+                                    "NVENC H.264 IDR must yield valid avcC"
+                                );
+                            }
+                            VideoCodec::Hevc => {
+                                assert!(
+                                    crate::nalu::build_hvcc_from_annex_b(&pkt.annex_b).is_some(),
+                                    "NVENC HEVC IDR must yield valid hvcC"
+                                );
+                            }
                         }
                     }
+                    if pkt.is_keyframe {
+                        got_idr = true;
+                    }
+                    assert!(!pkt.annex_b.is_empty());
+                    total_pkts += 1;
                 }
-                if pkt.is_keyframe {
-                    got_idr = true;
-                }
-                assert!(!pkt.annex_b.is_empty());
             }
             assert!(got_idr);
+            assert!(total_pkts >= 9, "expected at least 9 emitted packets, got {total_pkts}");
+            assert_eq!(
+                saw_positive_cts, expect_bframes,
+                "B-frame CTS mismatch for {codec:?} {rc:?}"
+            );
         }
     }
 }

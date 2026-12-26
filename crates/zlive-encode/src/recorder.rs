@@ -80,9 +80,11 @@ impl RecordingWriter {
                     let mut did_work = false;
                     while let Ok(vpkt) = video_rx.try_recv() {
                         did_work = true;
+                        let cts_offset_100ns = (vpkt.pts_100ns - vpkt.dts_100ns).max(0);
                         if let Err(err) = writer.push_video_frame(
                             &vpkt.annex_b,
                             vpkt.duration_100ns,
+                            cts_offset_100ns,
                             vpkt.is_keyframe,
                         ) {
                             error!("fMP4 video write error: {err:#}");

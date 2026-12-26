@@ -222,8 +222,12 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
     let nv12_h = [
         Nv12Surface::new(gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
         Nv12Surface::new(gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
+        Nv12Surface::new(gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
+        Nv12Surface::new(gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
     ];
     let nv12_v = [
+        Nv12Surface::new(gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
+        Nv12Surface::new(gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
         Nv12Surface::new(gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
         Nv12Surface::new(gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
     ];
@@ -783,8 +787,12 @@ impl ZLiveApp {
         let nv12_h = [
             Nv12Surface::new(engine_gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
             Nv12Surface::new(engine_gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
+            Nv12Surface::new(engine_gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
+            Nv12Surface::new(engine_gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
         ];
         let nv12_v = [
+            Nv12Surface::new(engine_gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
+            Nv12Surface::new(engine_gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
             Nv12Surface::new(engine_gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
             Nv12Surface::new(engine_gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
         ];

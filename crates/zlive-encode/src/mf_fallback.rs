@@ -213,6 +213,7 @@ impl MfH264Encoder {
                         return Ok(Some(EncodedVideoPacket {
                             codec: VideoCodec::H264,
                             pts_100ns,
+                            dts_100ns: pts_100ns,
                             duration_100ns: self.frame_duration_100ns,
                             is_keyframe,
                             annex_b,

@@ -15,6 +15,7 @@ const AUDIO_TIMESCALE: u32 = AUDIO_SAMPLE_RATE;
 struct PendingVideoSample {
     data: Vec<u8>,
     duration: u32,
+    cts_offset: u32,
     is_keyframe: bool,
 }
 
@@ -28,6 +29,7 @@ struct PendingAudioSample {
 #[derive(Debug, Clone, Default)]
 struct HybridTrackIndex {
     sample_durations: Vec<u32>,
+    sample_cts_offsets: Vec<u32>,
     sample_sizes: Vec<u32>,
     /// 1-based sync/keyframe sample indices (populated for video; empty for AAC audio).
     sync_samples: Vec<u32>,
@@ -117,6 +119,7 @@ impl Fmp4Writer {
         &mut self,
         annex_b: &[u8],
         duration_100ns: i64,
+        cts_offset_100ns: i64,
         is_keyframe: bool,
     ) -> Result<()> {
         if !self.header_written {
@@ -143,10 +146,16 @@ impl Fmp4Writer {
         let duration_90k =
             ((duration_100ns.max(1) as u64 * VIDEO_TIMESCALE as u64 + 5_000_000) / 10_000_000)
                 .max(1) as u32;
+        let cts_90k = if cts_offset_100ns > 0 {
+            ((cts_offset_100ns as u64 * VIDEO_TIMESCALE as u64 + 5_000_000) / 10_000_000) as u32
+        } else {
+            0
+        };
 
         self.pending_video.push(PendingVideoSample {
             data: mp4_sample,
             duration: duration_90k,
+            cts_offset: cts_90k,
             is_keyframe,
         });
         Ok(())
@@ -463,6 +472,7 @@ impl Fmp4Writer {
                     self.video_index.sync_samples.push(sample_num_1based);
                 }
                 self.video_index.sample_durations.push(v.duration);
+                self.video_index.sample_cts_offsets.push(v.cts_offset);
                 self.video_index.sample_sizes.push(v.data.len() as u32);
                 self.video_decode_time += v.duration as u64;
                 payload_cursor += v.data.len() as u64;
@@ -524,7 +534,9 @@ impl Fmp4Writer {
                     traf.extend_from_slice(&make_full_box(b"tfdt", 1, 0, |tfdt| {
                         tfdt.extend_from_slice(&self.video_decode_time.to_be_bytes());
                     }));
-                    traf.extend_from_slice(&make_full_box(b"trun", 0, 0x00_0701, |trun| {
+                    let has_cts = video.iter().any(|s| s.cts_offset != 0);
+                    let trun_flags = if has_cts { 0x00_0F01 } else { 0x00_0701 };
+                    traf.extend_from_slice(&make_full_box(b"trun", 0, trun_flags, |trun| {
                         trun.extend_from_slice(&(video.len() as u32).to_be_bytes());
                         trun.extend_from_slice(&data_offsets[0].to_be_bytes());
                         for s in video {
@@ -533,9 +545,12 @@ impl Fmp4Writer {
                             let flags: u32 = if s.is_keyframe {
                                 0x0200_0000 // IDR / Sync sample
                             } else {
-                                0x0101_0000 // Non-sync P-frame
+                                0x0101_0000 // Non-sync P/B-frame
                             };
                             trun.extend_from_slice(&flags.to_be_bytes());
+                            if has_cts {
+                                trun.extend_from_slice(&s.cts_offset.to_be_bytes());
+                            }
                         }
                     }));
                 }));
@@ -636,7 +651,28 @@ fn append_hybrid_stbl_tables(stbl: &mut Vec<u8>, idx: &HybridTrackIndex, include
         }
     }));
 
-    // 2. `stss`: exact 1-based keyframe sync sample table (eliminates VLC fast-seek smear!)
+    // 2. `ctts`: run-length encoded (sample_count, sample_offset) when B-frames are present.
+    if include_stss && idx.sample_cts_offsets.iter().any(|&c| c != 0) {
+        let mut ctts_entries: Vec<(u32, u32)> = Vec::new();
+        for &cts in &idx.sample_cts_offsets {
+            if let Some(last) = ctts_entries.last_mut()
+                && last.1 == cts
+            {
+                last.0 += 1;
+            } else {
+                ctts_entries.push((1, cts));
+            }
+        }
+        stbl.extend_from_slice(&make_full_box(b"ctts", 0, 0, |b| {
+            b.extend_from_slice(&(ctts_entries.len() as u32).to_be_bytes());
+            for (cnt, offset) in &ctts_entries {
+                b.extend_from_slice(&cnt.to_be_bytes());
+                b.extend_from_slice(&offset.to_be_bytes());
+            }
+        }));
+    }
+
+    // 3. `stss`: exact 1-based keyframe sync sample table (eliminates VLC fast-seek smear!)
     if include_stss && !idx.sync_samples.is_empty() {
         stbl.extend_from_slice(&make_full_box(b"stss", 0, 0, |b| {
             b.extend_from_slice(&(idx.sync_samples.len() as u32).to_be_bytes());
@@ -806,11 +842,11 @@ mod tests {
         ];
         let pframe = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x33];
 
-        writer.push_video_frame(&idr, 166_667, true).unwrap();
+        writer.push_video_frame(&idr, 166_667, 0, true).unwrap();
         writer.push_audio_frame(0, &[0x21, 0x10, 0x04, 0x60]).unwrap();
         writer.push_audio_frame(1, &[0x21, 0x10, 0x04, 0x61]).unwrap();
-        writer.push_video_frame(&pframe, 166_667, false).unwrap();
-        writer.push_video_frame(&idr, 166_667, true).unwrap();
+        writer.push_video_frame(&pframe, 166_667, 0, false).unwrap();
+        writer.push_video_frame(&idr, 166_667, 0, true).unwrap();
         drop(writer);
 
         let bytes = std::fs::read(&path).unwrap();
@@ -840,14 +876,15 @@ mod tests {
             0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0x11,
         ];
         let pframe = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x33];
-        writer.push_video_frame(&idr, 166_667, true).unwrap();
-        writer.push_video_frame(&pframe, 166_667, false).unwrap();
+        writer.push_video_frame(&idr, 166_667, 333_334, true).unwrap();
+        writer.push_video_frame(&pframe, 166_667, 666_667, false).unwrap();
         writer.push_audio_frame(0, &[0x21, 0x10, 0x04, 0x60]).unwrap();
-        writer.push_video_frame(&idr, 166_667, true).unwrap();
+        writer.push_video_frame(&idr, 166_667, 333_334, true).unwrap();
         writer.finish().unwrap();
 
         let bytes = std::fs::read(&path).unwrap();
         assert!(bytes.windows(4).any(|w| w == b"moov"));
+        assert!(bytes.windows(4).any(|w| w == b"ctts"));
         assert!(bytes.windows(4).any(|w| w == b"stss"));
         assert!(bytes.windows(4).any(|w| w == b"co64"));
         assert!(bytes.windows(4).any(|w| w == b"free"));

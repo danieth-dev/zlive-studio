@@ -79,23 +79,32 @@ pub fn build_video_sequence_header_from_annex_b(
     }
 }
 
-/// Converts an Annex-B encoded frame into an RTMP/FLV Video Tag payload (0 B-frames -> CTS = 0).
+/// Converts an Annex-B encoded frame into an RTMP/FLV Video Tag payload with a signed 24-bit
+/// `CompositionTimeOffset` (`CTS = PTS - DTS` in milliseconds) for B-frame compatibility across
+/// Twitch, YouTube, Kick, TikTok, and custom RTMP/Enhanced-RTMP servers.
 /// Returns `None` if the frame contains only parameter sets and no VCL slice data.
 pub fn build_video_frame_from_annex_b(
     codec: VideoCodec,
     is_keyframe: bool,
+    composition_time_ms: i32,
     annex_b: &[u8],
 ) -> Option<Vec<u8>> {
     let mp4_nalus = annex_b_to_mp4_sample(codec, annex_b);
     if mp4_nalus.is_empty() {
         return None;
     }
+    let cts = composition_time_ms.clamp(-0x0080_0000, 0x007F_FFFF);
+    let cts_bytes = [
+        ((cts >> 16) & 0xFF) as u8,
+        ((cts >> 8) & 0xFF) as u8,
+        (cts & 0xFF) as u8,
+    ];
     match codec {
         VideoCodec::H264 => {
             let mut out = Vec::with_capacity(5 + mp4_nalus.len());
             out.push(if is_keyframe { 0x17 } else { 0x27 });
             out.push(0x01); // AVCPacketType = NALU
-            out.extend_from_slice(&[0x00, 0x00, 0x00]); // CompositionTime = 0
+            out.extend_from_slice(&cts_bytes);
             out.extend_from_slice(&mp4_nalus);
             Some(out)
         }
@@ -104,7 +113,7 @@ pub fn build_video_frame_from_annex_b(
             // Enhanced RTMP: IsExHeader(0x80) | FrameType(1=key, 2=inter) | PacketType=1 (CodedFrames)
             out.push(if is_keyframe { 0x91 } else { 0xA1 });
             out.extend_from_slice(&HEVC_FOURCC);
-            out.extend_from_slice(&[0x00, 0x00, 0x00]); // CompositionTimeOffset = 0
+            out.extend_from_slice(&cts_bytes);
             out.extend_from_slice(&mp4_nalus);
             Some(out)
         }
@@ -145,9 +154,9 @@ mod tests {
         assert_eq!(&seq[..5], &[0x17, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(seq[5], 1); // avcC version
 
-        let frame = build_video_frame_from_annex_b(VideoCodec::H264, true, &annex_b)
+        let frame = build_video_frame_from_annex_b(VideoCodec::H264, true, 33, &annex_b)
             .expect("H264 frame");
-        assert_eq!(&frame[..5], &[0x17, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(&frame[..5], &[0x17, 0x01, 0x00, 0x00, 0x21]);
         assert_eq!(&frame[5..9], &4u32.to_be_bytes());
         assert_eq!(frame[9], 0x65);
     }
@@ -172,9 +181,9 @@ mod tests {
         assert_eq!(&seq[..5], &[0x90, b'h', b'v', b'c', b'1']);
         assert_eq!(seq[5], 1); // hvcC configurationVersion
 
-        let frame = build_video_frame_from_annex_b(VideoCodec::Hevc, true, &annex_b)
+        let frame = build_video_frame_from_annex_b(VideoCodec::Hevc, true, 66, &annex_b)
             .expect("HEVC frame");
-        assert_eq!(&frame[..8], &[0x91, b'h', b'v', b'c', b'1', 0x00, 0x00, 0x00]);
+        assert_eq!(&frame[..8], &[0x91, b'h', b'v', b'c', b'1', 0x00, 0x00, 0x42]);
         assert_eq!(&frame[8..12], &4u32.to_be_bytes());
         assert_eq!(frame[12], 0x26);
     }
