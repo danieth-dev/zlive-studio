@@ -2240,7 +2240,7 @@ impl StudioUiState {
     ) {
         let total_dests = config.destinations.len();
         let enabled_dests = config.enabled_destination_count();
-        // Contextual mini-toolbar (no redundant "DESTINOS" header!)
+        // Contextual mini-toolbar (no redundant "MULTISTREAMS" header!)
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("{enabled_dests}/{total_dests} activos"))
@@ -2252,43 +2252,112 @@ impl StudioUiState {
                     }),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled_ui(!stream_stats.active, |ui| {
-                        icon_label_button(
-                            ui,
-                            IconKind::Plus,
-                            "RTMP",
-                            theme::TEXT_SECONDARY,
-                            theme::TEXT_PRIMARY,
-                            theme::BG_ELEVATED,
-                            theme::BG_HOVER,
-                            Stroke::new(1.0, theme::BORDER_STRONG),
-                            vec2(0.0, 22.0),
-                        )
-                    })
+                let add_resp = ui.add_enabled_ui(!stream_stats.active, |ui| {
+                    let mb = ui.menu_button(
+                        RichText::new("     Añadir")
+                            .size(11.5)
+                            .color(theme::TEXT_PRIMARY),
+                        |ui| {
+                            ui.set_min_width(200.0);
+                            ui.label(theme::semibold(
+                                "Añadir plataforma",
+                                11.0,
+                                theme::TEXT_MUTED,
+                            ));
+                            ui.add_space(3.0);
+                            ui.with_layout(
+                                egui::Layout::top_down_justified(egui::Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    for platform in PlatformKind::ALL {
+                                        let canvas = platform.default_canvas();
+                                        let aspect = match canvas {
+                                            CanvasKind::Horizontal => "16:9",
+                                            CanvasKind::Vertical => "9:16",
+                                        };
+                                        let [r, g, b] = platform.accent_rgb();
+                                        let dot_col = Color32::from_rgb(r, g, b);
+                                        let btn = ui.add(
+                                            egui::Button::new(
+                                                RichText::new(format!(
+                                                    "    {}  ·  {aspect}",
+                                                    platform.label()
+                                                ))
+                                                .size(12.0)
+                                                .color(theme::TEXT_PRIMARY),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                        );
+                                        ui.painter().circle_filled(
+                                            pos2(btn.rect.left() + 11.0, btn.rect.center().y),
+                                            3.5,
+                                            dot_col,
+                                        );
+                                        if btn.clicked() {
+                                            let dest = DestinationConfig {
+                                                id: Uuid::new_v4().to_string(),
+                                                name: platform.label().to_string(),
+                                                platform,
+                                                canvas,
+                                                enabled: false,
+                                                server_url: platform
+                                                    .default_rtmp_url()
+                                                    .to_string(),
+                                                stream_key: String::new(),
+                                                twitch_bandwidth_test: false,
+                                            };
+                                            self.editing_dest_id = Some(dest.id.clone());
+                                            self.dest_show_key = false;
+                                            self.dest_test_state = None;
+                                            config.destinations.push(dest);
+                                            signals.config_dirty = true;
+                                            ui.close();
+                                        }
+                                    }
+                                },
+                            );
+                        },
+                    );
+                    let plus_r = Rect::from_center_size(
+                        pos2(mb.response.rect.left() + 13.0, mb.response.rect.center().y),
+                        Vec2::splat(11.0),
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        plus_r,
+                        IconKind::Plus,
+                        if stream_stats.active {
+                            theme::TEXT_MUTED
+                        } else {
+                            theme::TEXT_SECONDARY
+                        },
+                    );
+                    mb.response
+                });
+                add_resp
                     .inner
-                    .on_disabled_hover_text("Detén el directo para añadir o quitar destinos")
-                    .clicked()
-                {
-                    let dest = DestinationConfig {
-                        id: Uuid::new_v4().to_string(),
-                        name: "RTMP Custom".to_string(),
-                        platform: PlatformKind::Custom,
-                        canvas: CanvasKind::Horizontal,
-                        enabled: false,
-                        server_url: PlatformKind::Custom.default_rtmp_url().to_string(),
-                        stream_key: String::new(),
-                        twitch_bandwidth_test: false,
-                    };
-                    self.editing_dest_id = Some(dest.id.clone());
-                    self.dest_show_key = false;
-                    self.dest_test_state = None;
-                    config.destinations.push(dest);
-                    signals.config_dirty = true;
-                }
+                    .on_disabled_hover_text("Detén el directo para añadir o quitar multistreams");
             });
         });
         ui.add_space(6.0);
+
+        if config.destinations.is_empty() {
+            ui.add_space(12.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("Sin multistreams configurados")
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.label(
+                    RichText::new("Usa «+ Añadir» para agregar Twitch, YouTube, TikTok, Kick o RTMP.")
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+            return;
+        }
 
         egui::ScrollArea::vertical()
             .id_salt("dest_console_scroll")
@@ -2422,7 +2491,7 @@ impl StudioUiState {
                                         })
                                         .response
                                         .on_disabled_hover_text(
-                                            "Detén el directo para cambiar destinos activos",
+                                            "Detén el directo para cambiar multistreams activos",
                                         );
 
                                         if icon_button(
@@ -2543,7 +2612,7 @@ impl StudioUiState {
                         IconKind::Broadcast,
                         theme::ACCENT,
                         "Directo".to_string(),
-                        "Sin destinos".to_string(),
+                        "Sin multistreams".to_string(),
                         theme::BG_ELEVATED,
                         Stroke::new(1.0, theme::BORDER_STRONG),
                         theme::TEXT_PRIMARY,
@@ -2553,7 +2622,7 @@ impl StudioUiState {
                         IconKind::Broadcast,
                         Color32::WHITE,
                         "Iniciar Directo".to_string(),
-                        format!("{active_dests} destino(s)"),
+                        format!("{active_dests} multistream(s)"),
                         theme::ACCENT,
                         Stroke::new(1.0, theme::ACCENT_HOVER),
                         Color32::WHITE,
@@ -3619,7 +3688,7 @@ impl StudioUiState {
         let (should_close, _) = show_studio_modal(
             ctx,
             "modal_edit_dest",
-            "Configurar destino RTMP / RTMPS",
+            "Configurar multistream (RTMP / RTMPS)",
             480.0,
             |ui| {
                 if let Some(dest) = config.destinations.iter_mut().find(|d| d.id == dest_id) {
@@ -3755,25 +3824,26 @@ impl StudioUiState {
                             start_probe = Some((dest.clone(), meta));
                         }
 
-                        if dest.platform == PlatformKind::Custom {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !stream_active,
-                                            egui::Button::new(
-                                                RichText::new("Eliminar destino")
-                                                    .color(theme::LIVE_RED),
-                                            ),
-                                        )
-                                        .clicked()
-                                    {
-                                        delete_dest = true;
-                                    }
-                                },
-                            );
-                        }
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !stream_active,
+                                        egui::Button::new(
+                                            RichText::new("Eliminar")
+                                                .color(theme::LIVE_RED),
+                                        ),
+                                    )
+                                    .on_disabled_hover_text(
+                                        "Detén el directo antes de eliminar un multistream",
+                                    )
+                                    .clicked()
+                                {
+                                    delete_dest = true;
+                                }
+                            },
+                        );
                     });
 
                     if let Some(st) = &self.dest_test_state {

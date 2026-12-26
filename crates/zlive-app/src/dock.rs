@@ -34,7 +34,7 @@ impl StudioPane {
             Self::Scenes => "Escenas",
             Self::Sources => "Fuentes",
             Self::AudioMixer => "Mezclador de Audio",
-            Self::Destinations => "Destinos",
+            Self::Destinations => "Multistreams",
             Self::ControlRoom => "Controles",
             Self::Inspector => "Inspector",
         }
@@ -60,7 +60,7 @@ pub fn spanish_dock_translations() -> Translations {
 
 /// Builds the default OBS-style ZLive layout:
 /// - Top: Escenas + Capas/Fuentes (left), Lienzo 16:9/9:16 (center), Inspector (right)
-/// - Bottom: Mezclador de Audio (left), Destinos (center), Controles (right)
+/// - Bottom: Mezclador de Audio (left), Multistreams (center), Controles (right)
 pub fn default_dock_state() -> DockState<StudioPane> {
     let mut dock = DockState::new(vec![StudioPane::Viewport]);
     let main = dock.main_surface_mut();

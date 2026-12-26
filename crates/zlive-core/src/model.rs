@@ -671,31 +671,11 @@ impl StudioConfig {
             },
             DestinationConfig {
                 id: Uuid::new_v4().to_string(),
-                name: "Kick".to_string(),
-                platform: PlatformKind::Kick,
-                canvas: CanvasKind::Horizontal,
-                enabled: false,
-                server_url: PlatformKind::Kick.default_rtmp_url().to_string(),
-                stream_key: String::new(),
-                twitch_bandwidth_test: false,
-            },
-            DestinationConfig {
-                id: Uuid::new_v4().to_string(),
                 name: "TikTok".to_string(),
                 platform: PlatformKind::TikTok,
                 canvas: CanvasKind::Vertical,
                 enabled: false,
                 server_url: PlatformKind::TikTok.default_rtmp_url().to_string(),
-                stream_key: String::new(),
-                twitch_bandwidth_test: false,
-            },
-            DestinationConfig {
-                id: Uuid::new_v4().to_string(),
-                name: "Instagram".to_string(),
-                platform: PlatformKind::Instagram,
-                canvas: CanvasKind::Vertical,
-                enabled: false,
-                server_url: PlatformKind::Instagram.default_rtmp_url().to_string(),
                 stream_key: String::new(),
                 twitch_bandwidth_test: false,
             },
@@ -828,5 +808,14 @@ mod tests {
         assert!(cfg.active_scene().is_some());
         assert_eq!(cfg.record_profile.mode, RecordMode::IndependentCqp);
         assert_eq!(cfg.record_profile.codec, VideoCodec::Hevc);
+        let platforms: Vec<PlatformKind> = cfg.destinations.iter().map(|d| d.platform).collect();
+        assert_eq!(
+            platforms,
+            vec![
+                PlatformKind::Twitch,
+                PlatformKind::YouTube,
+                PlatformKind::TikTok,
+            ]
+        );
     }
 }

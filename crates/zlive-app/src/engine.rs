@@ -662,7 +662,7 @@ fn start_streaming(
         .cloned()
         .collect();
     if enabled.is_empty() {
-        return Err(anyhow!("Activa al menos un destino antes de iniciar el directo"));
+        return Err(anyhow!("Activa al menos un multistream antes de iniciar el directo"));
     }
 
     // Validate every enabled destination URL & Stream Key upfront before creating NVENC sessions.
@@ -774,7 +774,7 @@ fn start_streaming(
         (false, true) => "9:16",
         (false, false) => "",
     };
-    let banner = format!("Directo ({layout_desc}) · conectando {dest_count} destino(s)...");
+    let banner = format!("Directo ({layout_desc}) · conectando {dest_count} multistream(s)...");
     info!(dest_count, layout_desc, "Started multistreaming pipeline");
 
     let gop_frames = (fps as u64 * keyframe_secs as u64).max(1);
