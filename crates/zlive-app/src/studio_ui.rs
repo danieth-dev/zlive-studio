@@ -216,6 +216,7 @@ impl StudioUiState {
                     config,
                     history,
                     recording_stats,
+                    replay_stats,
                     stream_stats,
                     telemetry,
                     &mut signals,
@@ -382,6 +383,7 @@ impl StudioUiState {
         config: &mut StudioConfig,
         history: &mut UndoStack<StudioConfig>,
         recording_stats: &RecordingStats,
+        replay_stats: &ReplayBufferStats,
         stream_stats: &StreamStats,
         telemetry: &EngineTelemetry,
         signals: &mut UiSignals,
@@ -738,61 +740,243 @@ impl StudioUiState {
                     signals.config_dirty = true;
                 }
 
-                // Compact telemetry health pill
+                // Clickable Telemetry Health Pill -> "Salud y Encoders" live popover
                 if ui.available_width() > 220.0 {
-                    egui::Frame::new()
-                        .fill(theme::BG_CANVAS)
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(9, 4))
-                        .show(ui, |ui| {
+                    let has_error = stream_stats
+                        .destinations
+                        .iter()
+                        .any(|d| d.state == DestinationConnectionState::Error)
+                        || recording_stats.last_error.is_some();
+                    let has_warning = telemetry.dropped_frames > 0
+                        || stream_stats
+                            .destinations
+                            .iter()
+                            .any(|d| d.state == DestinationConnectionState::Reconnecting);
+                    let (health_label, health_col) = if has_error {
+                        ("Error", theme::LIVE_RED)
+                    } else if has_warning {
+                        ("Atención", theme::WARN_AMBER)
+                    } else {
+                        ("Óptimo", theme::OK_GREEN)
+                    };
+
+                    let mut telem = format!(
+                        "{:.0} fps | {:.2} ms | {:.0} MB",
+                        telemetry.compositor_fps,
+                        telemetry.gpu_frame_ms,
+                        telemetry.process_ram_mb,
+                    );
+                    if telemetry.dropped_frames > 0 {
+                        telem.push_str(&format!(" | {} drop", telemetry.dropped_frames));
+                    }
+                    if ui.available_width() > 110.0 {
+                        telem.push_str(&format!(" | {}", short_gpu_name(&telemetry.gpu_name)));
+                    }
+
+                    let mb = ui.menu_button(
+                        theme::mono(
+                            format!("    {telem}"),
+                            10.5,
+                            if has_error {
+                                theme::LIVE_RED
+                            } else if has_warning {
+                                theme::WARN_AMBER
+                            } else {
+                                theme::TEXT_SECONDARY
+                            },
+                        ),
+                        |ui| {
+                            ui.set_min_width(310.0);
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let has_warning = telemetry.dropped_frames > 0
-                                    || stream_stats.destinations.iter().any(|d| {
-                                        matches!(
-                                            d.state,
-                                            DestinationConnectionState::Reconnecting
-                                                | DestinationConnectionState::Error
-                                        )
-                                    });
-                                let (led_r, _) =
-                                    ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                                ui.painter().circle_filled(
-                                    led_r.center(),
-                                    3.2,
-                                    if has_warning {
-                                        theme::WARN_AMBER
-                                    } else {
-                                        theme::OK_GREEN
-                                    },
-                                );
-                                let mut telem = format!(
-                                    "{:.0} fps | {:.2} ms | {:.0} MB",
-                                    telemetry.compositor_fps,
-                                    telemetry.gpu_frame_ms,
-                                    telemetry.process_ram_mb,
-                                );
-                                if telemetry.dropped_frames > 0 {
-                                    telem.push_str(&format!(" | {} drop", telemetry.dropped_frames));
-                                }
-                                if ui.available_width() > 110.0 {
-                                    telem.push_str(&format!(
-                                        " | {}",
-                                        short_gpu_name(&telemetry.gpu_name)
-                                    ));
-                                }
-                                ui.label(theme::mono(
-                                    telem,
-                                    10.5,
-                                    if has_warning {
-                                        theme::WARN_AMBER
-                                    } else {
-                                        theme::TEXT_SECONDARY
-                                    },
+                                ui.label(theme::semibold(
+                                    "Salud y Encoders",
+                                    12.5,
+                                    theme::TEXT_PRIMARY,
                                 ));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(theme::semibold(health_label, 11.0, health_col));
+                                        let (dr, _) = ui
+                                            .allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                                        ui.painter().circle_filled(dr.center(), 3.5, health_col);
+                                    },
+                                );
                             });
-                        });
+                            ui.separator();
+
+                            // GPU & Compositor stats
+                            egui::Grid::new("health_gpu_grid")
+                                .num_columns(2)
+                                .spacing([12.0, 3.0])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("GPU").size(11.0).color(theme::TEXT_MUTED),
+                                    );
+                                    ui.label(theme::mono(
+                                        format!(
+                                            "{} ({} MB VRAM)",
+                                            short_gpu_name(&telemetry.gpu_name),
+                                            telemetry.gpu_vram_mb
+                                        ),
+                                        10.5,
+                                        theme::TEXT_PRIMARY,
+                                    ));
+                                    ui.end_row();
+
+                                    ui.label(
+                                        RichText::new("Compositor")
+                                            .size(11.0)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                    ui.label(theme::mono(
+                                        format!(
+                                            "{:.1} fps · {:.2} ms GPU · {:.0} MB RAM",
+                                            telemetry.compositor_fps,
+                                            telemetry.gpu_frame_ms,
+                                            telemetry.process_ram_mb
+                                        ),
+                                        10.5,
+                                        theme::TEXT_PRIMARY,
+                                    ));
+                                    ui.end_row();
+
+                                    ui.label(
+                                        RichText::new("Sesiones NVENC")
+                                            .size(11.0)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                    ui.label(theme::mono(
+                                        format!(
+                                            "{} activas · {} frames perdidos",
+                                            telemetry.active_nvenc_sessions,
+                                            telemetry.dropped_frames
+                                        ),
+                                        10.5,
+                                        if telemetry.dropped_frames > 0 {
+                                            theme::WARN_AMBER
+                                        } else {
+                                            theme::OK_GREEN
+                                        },
+                                    ));
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(4.0);
+                            ui.separator();
+
+                            // Recording & Replay Buffer
+                            ui.label(theme::semibold(
+                                "Grabación y Búfer",
+                                11.0,
+                                theme::TEXT_SECONDARY,
+                            ));
+                            if recording_stats.active {
+                                let mb = recording_stats.bytes_written as f64 / (1024.0 * 1024.0);
+                                ui.label(theme::mono(
+                                    format!(
+                                        "REC · {} · {:.1} MB · {}",
+                                        format_duration(recording_stats.elapsed_secs),
+                                        mb,
+                                        format_kbps(telemetry.record_kbps)
+                                    ),
+                                    10.5,
+                                    theme::LIVE_RED,
+                                ));
+                            } else {
+                                ui.label(
+                                    RichText::new("Grabación: en reposo")
+                                        .size(10.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
+                            if replay_stats.active {
+                                let rmb = replay_stats.ram_bytes as f64 / (1024.0 * 1024.0);
+                                ui.label(theme::mono(
+                                    format!(
+                                        "Búfer RAM · {:.0}s/{}s · {:.1} MB · {} clips",
+                                        replay_stats.buffered_secs,
+                                        replay_stats.target_secs,
+                                        rmb,
+                                        replay_stats.clips_saved
+                                    ),
+                                    10.5,
+                                    theme::OK_GREEN,
+                                ));
+                            } else {
+                                ui.label(
+                                    RichText::new("Replay Buffer: inactivo")
+                                        .size(10.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
+
+                            ui.add_space(4.0);
+                            ui.separator();
+
+                            // Active Multistreams breakdown
+                            ui.label(theme::semibold(
+                                "Salidas Multistream",
+                                11.0,
+                                theme::TEXT_SECONDARY,
+                            ));
+                            if stream_stats.active && !stream_stats.destinations.is_empty() {
+                                for d in &stream_stats.destinations {
+                                    let (st_txt, st_col) = match d.state {
+                                        DestinationConnectionState::Live => {
+                                            ("Vivo", theme::OK_GREEN)
+                                        }
+                                        DestinationConnectionState::Connecting => {
+                                            ("Conectando", theme::GAME_CYAN)
+                                        }
+                                        DestinationConnectionState::Reconnecting => {
+                                            ("Reintento", theme::WARN_AMBER)
+                                        }
+                                        DestinationConnectionState::Error => {
+                                            ("Error", theme::LIVE_RED)
+                                        }
+                                        DestinationConnectionState::Idle => {
+                                            ("Detenido", theme::TEXT_MUTED)
+                                        }
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(theme::semibold(
+                                            truncate(&d.name, 14),
+                                            10.5,
+                                            theme::TEXT_PRIMARY,
+                                        ));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(theme::mono(
+                                                    format!(
+                                                        "{st_txt} · {} · {} drop",
+                                                        format_kbps(d.bitrate_kbps),
+                                                        d.dropped_frames
+                                                    ),
+                                                    10.0,
+                                                    st_col,
+                                                ));
+                                            },
+                                        );
+                                    });
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("Sin emisiones activas (0 sesiones RTMP)")
+                                        .size(10.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
+                        },
+                    );
+                    ui.painter().circle_filled(
+                        pos2(mb.response.rect.left() + 11.0, mb.response.rect.center().y),
+                        3.2,
+                        health_col,
+                    );
+                    mb.response
+                        .on_hover_text("Clic para abrir Salud y Encoders en vivo");
                 }
             });
         });
