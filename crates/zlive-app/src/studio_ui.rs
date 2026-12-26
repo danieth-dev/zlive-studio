@@ -5,7 +5,7 @@ use egui::{Color32, CornerRadius, Margin, Rect, RichText, Sense, Stroke, StrokeK
 use egui_dock::{DockArea, DockState, TabViewer};
 use uuid::Uuid;
 use zlive_audio::{AudioAppInfo, AudioDeviceInfo, AudioEngine};
-use zlive_capture::{DisplayInfo, WindowInfo, probe_image_dimensions};
+use zlive_capture::{DisplayInfo, WebcamInfo, WindowInfo, probe_image_dimensions};
 use zlive_core::{
     AudioChannelConfig, AudioFilterConfig, AudioSourceKind, CanvasKind, CropRect,
     DestinationConfig, EngineTelemetry, HotkeyAction, HotkeyBinding, HotkeysConfig, Layer,
@@ -179,6 +179,7 @@ impl StudioUiState {
         history: &mut UndoStack<StudioConfig>,
         displays: &[DisplayInfo],
         windows: &[WindowInfo],
+        webcams: &[WebcamInfo],
         layer_sizes: &HashMap<String, [f32; 2]>,
         audio_engine: &AudioEngine,
         audio_apps: &[AudioAppInfo],
@@ -278,7 +279,15 @@ impl StudioUiState {
 
         // 3. Native egui::Modal overlays (Obsidian Crimson card strictly ABOVE backdrop)
         if self.show_add_source_modal {
-            self.draw_add_source_modal(ui.ctx(), config, history, displays, windows, &mut signals);
+            self.draw_add_source_modal(
+                ui.ctx(),
+                config,
+                history,
+                displays,
+                windows,
+                webcams,
+                &mut signals,
+            );
         }
         if self.show_add_audio_app_modal {
             self.draw_add_audio_app_modal(ui.ctx(), config, audio_apps, &mut signals);
@@ -1292,6 +1301,8 @@ impl StudioUiState {
                         SourceKind::Window { .. } => IconKind::Window,
                         SourceKind::Image { .. } => IconKind::Image,
                         SourceKind::SolidColor { .. } => IconKind::ColorSwatch,
+                        SourceKind::Webcam { .. } => IconKind::Monitor,
+                        SourceKind::Text { .. } => IconKind::Edit,
                     };
                     let is_selected = self.selected_layer_id.as_deref() == Some(layer_id.as_str());
                     let is_renaming =
@@ -3209,6 +3220,97 @@ impl StudioUiState {
                 if let Some(layer) = config.active_scene_mut().and_then(|s| s.layer_mut(&sel_id)) {
                     match self.inspector_tab {
                         InspectorTab::Style => {
+                            // Contextual source properties (Text / Webcam) right at the top of Imagen
+                            match &mut layer.kind {
+                                SourceKind::Text {
+                                    content,
+                                    font_size,
+                                    color,
+                                    bg_color,
+                                    bold,
+                                } => {
+                                    egui::Frame::new()
+                                        .fill(theme::BG_ELEVATED)
+                                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 8))
+                                        .show(ui, |ui| {
+                                            ui.label(theme::semibold(
+                                                "Texto",
+                                                11.0,
+                                                theme::TEXT_SECONDARY,
+                                            ));
+                                            ui.add_space(3.0);
+                                            let r = ui.add(
+                                                egui::TextEdit::multiline(content)
+                                                    .desired_rows(2)
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                            if r.changed() {
+                                                tracker.discrete();
+                                            }
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                let r = ui.add(
+                                                    egui::DragValue::new(font_size)
+                                                        .range(16..=160)
+                                                        .suffix(" px"),
+                                                );
+                                                tracker.continuous(&r, history, &snapshot_before);
+                                                if ui.checkbox(bold, "Negrita").changed() {
+                                                    tracker.discrete();
+                                                }
+                                            });
+                                            ui.add_space(3.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label("Texto:");
+                                                let mut fg = Color32::from_rgba_unmultiplied(
+                                                    color[0], color[1], color[2], color[3],
+                                                );
+                                                if ui.color_edit_button_srgba(&mut fg).changed() {
+                                                    *color = [fg.r(), fg.g(), fg.b(), fg.a()];
+                                                    tracker.discrete();
+                                                }
+                                                ui.add_space(8.0);
+                                                ui.label("Fondo:");
+                                                let mut bg = Color32::from_rgba_unmultiplied(
+                                                    bg_color[0],
+                                                    bg_color[1],
+                                                    bg_color[2],
+                                                    bg_color[3],
+                                                );
+                                                if ui.color_edit_button_srgba(&mut bg).changed() {
+                                                    *bg_color = [bg.r(), bg.g(), bg.b(), bg.a()];
+                                                    tracker.discrete();
+                                                }
+                                            });
+                                        });
+                                    ui.add_space(6.0);
+                                }
+                                SourceKind::Webcam { mirror_x, .. } => {
+                                    egui::Frame::new()
+                                        .fill(theme::BG_ELEVATED)
+                                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 8))
+                                        .show(ui, |ui| {
+                                            ui.label(theme::semibold(
+                                                "Cámara",
+                                                11.0,
+                                                theme::TEXT_SECONDARY,
+                                            ));
+                                            ui.add_space(3.0);
+                                            if ui
+                                                .checkbox(mirror_x, "Espejo horizontal")
+                                                .changed()
+                                            {
+                                                tracker.discrete();
+                                            }
+                                        });
+                                    ui.add_space(6.0);
+                                }
+                                _ => {}
+                            }
                             let t = layer.transform_mut(canvas);
                             egui::Frame::new()
                                 .fill(theme::BG_ELEVATED)
@@ -3374,6 +3476,7 @@ impl StudioUiState {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_add_source_modal(
         &mut self,
         ctx: &egui::Context,
@@ -3381,6 +3484,7 @@ impl StudioUiState {
         history: &mut UndoStack<StudioConfig>,
         displays: &[DisplayInfo],
         windows: &[WindowInfo],
+        webcams: &[WebcamInfo],
         signals: &mut UiSignals,
     ) {
         let mut added_layer: Option<Layer> = None;
@@ -3483,9 +3587,82 @@ impl StudioUiState {
                     });
 
                 ui.add_space(10.0);
-                ui.label(theme::semibold("Overlays y fondos", 12.0, theme::TEXT_PRIMARY));
+                ui.label(theme::semibold("Cámaras / Webcam", 12.0, theme::TEXT_PRIMARY));
+                ui.add_space(3.0);
+                if webcams.is_empty() {
+                    ui.label(
+                        RichText::new("No se detectaron cámaras conectadas.")
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                } else {
+                    for cam in webcams {
+                        if icon_label_button(
+                            ui,
+                            IconKind::Monitor,
+                            &cam.label,
+                            theme::ACCENT_TEXT,
+                            theme::TEXT_PRIMARY,
+                            theme::BG_ELEVATED,
+                            theme::BG_HOVER,
+                            Stroke::new(1.0, theme::BORDER_SUBTLE),
+                            vec2(ui.available_width(), 28.0),
+                        )
+                        .clicked()
+                        {
+                            let mut layer = Layer::new(
+                                cam.label.clone(),
+                                SourceKind::Webcam {
+                                    device_id: cam.device_id.clone(),
+                                    label: cam.label.clone(),
+                                    mirror_x: true,
+                                },
+                            );
+                            layer.horizontal.width = 480.0;
+                            layer.horizontal.height = 270.0;
+                            layer.horizontal.x = 1920.0 - 480.0 - 40.0;
+                            layer.horizontal.y = 1080.0 - 270.0 - 40.0;
+                            layer.vertical.fit_to_canvas(CanvasKind::Vertical, 1280.0, 720.0);
+                            added_layer = Some(layer);
+                        }
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.label(theme::semibold("Texto, overlays y fondos", 12.0, theme::TEXT_PRIMARY));
                 ui.add_space(3.0);
                 ui.horizontal(|ui| {
+                    if icon_label_button(
+                        ui,
+                        IconKind::Edit,
+                        "Texto",
+                        theme::ACCENT_TEXT,
+                        theme::TEXT_PRIMARY,
+                        theme::BG_ELEVATED,
+                        theme::BG_HOVER,
+                        Stroke::new(1.0, theme::BORDER_SUBTLE),
+                        vec2(0.0, 28.0),
+                    )
+                    .clicked()
+                    {
+                        let mut layer = Layer::new(
+                            "Texto",
+                            SourceKind::Text {
+                                content: "ZLive Studio".to_string(),
+                                font_size: 56,
+                                color: [244, 244, 246, 255],
+                                bg_color: [17, 17, 20, 180],
+                                bold: true,
+                            },
+                        );
+                        layer.horizontal.width = 420.0;
+                        layer.horizontal.height = 96.0;
+                        layer.horizontal.center_on(CanvasKind::Horizontal);
+                        layer.vertical.width = 420.0;
+                        layer.vertical.height = 96.0;
+                        layer.vertical.center_on(CanvasKind::Vertical);
+                        added_layer = Some(layer);
+                    }
                     if icon_label_button(
                         ui,
                         IconKind::Image,
@@ -5751,6 +5928,7 @@ mod ui_tests {
                 ui,
                 cfg,
                 hist,
+                &[],
                 &[],
                 &[],
                 &layer_sizes,

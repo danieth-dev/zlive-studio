@@ -69,6 +69,23 @@ pub enum SourceKind {
     SolidColor {
         color: [f32; 4],
     },
+    Webcam {
+        device_id: String,
+        label: String,
+        #[serde(default)]
+        mirror_x: bool,
+    },
+    Text {
+        content: String,
+        font_size: u32,
+        /// Straight RGBA text color (`0..=255`).
+        color: [u8; 4],
+        /// Optional background pill RGBA (`alpha == 0` = transparent).
+        #[serde(default)]
+        bg_color: [u8; 4],
+        #[serde(default = "default_true")]
+        bold: bool,
+    },
 }
 
 impl SourceKind {
@@ -78,6 +95,8 @@ impl SourceKind {
             Self::Window { .. } => "Ventana / Juego",
             Self::Image { .. } => "Imagen",
             Self::SolidColor { .. } => "Color",
+            Self::Webcam { .. } => "Cámara",
+            Self::Text { .. } => "Texto",
         }
     }
 }
@@ -284,7 +303,7 @@ impl Layer {
                 horizontal.fit_to_canvas(CanvasKind::Horizontal, 1920.0, 1080.0);
                 vertical.fit_to_canvas(CanvasKind::Vertical, 1920.0, 1080.0);
             }
-            SourceKind::Image { .. } => {
+            SourceKind::Image { .. } | SourceKind::Webcam { .. } | SourceKind::Text { .. } => {
                 horizontal.width = 480.0;
                 horizontal.height = 270.0;
                 horizontal.center_on(CanvasKind::Horizontal);

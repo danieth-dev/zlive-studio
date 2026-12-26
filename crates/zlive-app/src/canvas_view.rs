@@ -271,6 +271,8 @@ impl CanvasInteractionState {
                     SourceKind::Window { .. } => IconKind::Window,
                     SourceKind::Image { .. } => IconKind::Image,
                     SourceKind::SolidColor { .. } => IconKind::ColorSwatch,
+                    SourceKind::Webcam { .. } => IconKind::Monitor,
+                    SourceKind::Text { .. } => IconKind::Edit,
                 };
                 (l.name.clone(), icon)
             })

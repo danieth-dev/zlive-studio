@@ -10,7 +10,10 @@ use zlive_audio::{
     AudioEngine, AudioRecordingTap, AudioStreamTap, MAX_RECORD_TRACKS,
     default_audio_specific_config,
 };
-use zlive_capture::{CaptureManager, DisplayInfo, WindowInfo, enumerate_displays, enumerate_windows};
+use zlive_capture::{
+    CaptureManager, DisplayInfo, WebcamInfo, WindowInfo, enumerate_displays, enumerate_webcams,
+    enumerate_windows,
+};
 use zlive_core::{
     CanvasKind, EngineTelemetry, HORIZONTAL_HEIGHT, HORIZONTAL_WIDTH, Layer, RecordMode,
     SourceKind, StudioConfig, VERTICAL_HEIGHT, VERTICAL_WIDTH, VideoCodec, ViewportMode,
@@ -35,6 +38,7 @@ pub struct EngineSnapshot {
     pub stream_stats: StreamStats,
     pub displays: Vec<DisplayInfo>,
     pub windows: Vec<WindowInfo>,
+    pub webcams: Vec<WebcamInfo>,
     pub layer_sizes: HashMap<String, [f32; 2]>,
     pub status_banner: Option<String>,
 }
@@ -102,6 +106,7 @@ impl VideoEngineHandle {
             stream_stats: StreamStats::default(),
             displays: enumerate_displays(),
             windows: enumerate_windows(),
+            webcams: enumerate_webcams(),
             layer_sizes: HashMap::new(),
             status_banner: None,
         }));
@@ -304,6 +309,7 @@ fn engine_thread_loop(
                     if let Ok(mut g) = snapshot.write() {
                         g.displays = captures.displays().to_vec();
                         g.windows = captures.windows().to_vec();
+                        g.webcams = captures.webcams().to_vec();
                     }
                 }
                 EngineCommand::StopRecording => {
@@ -704,6 +710,7 @@ fn engine_thread_loop(
                 g.stream_stats = stream_stats;
                 g.displays = captures.displays().to_vec();
                 g.windows = captures.windows().to_vec();
+                g.webcams = captures.webcams().to_vec();
                 g.layer_sizes = layer_sizes;
                 if let Some(msg) = status_banner.take() {
                     g.status_banner = Some(msg);
