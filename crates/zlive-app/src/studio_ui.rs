@@ -170,7 +170,7 @@ impl StudioUiState {
         // 3. Collapsible Left Rail (Scenes + Layers/Sources unified)
         if self.show_left_rail {
             egui::Panel::left("zlive_left_rail")
-                .exact_size(226.0)
+                .exact_size(258.0)
                 .frame(
                     egui::Frame::new()
                         .fill(theme::BG_PANEL)
@@ -217,10 +217,7 @@ impl StudioUiState {
                 signals.config_dirty |= res.dirty;
             });
 
-        // 6. Dimmed Backdrop + Modals
-        if modal_open {
-            draw_modal_backdrop(ui.ctx());
-        }
+        // 6. Native egui::Modal overlays (backdrop stays strictly BEHIND modal card)
         if self.show_add_source_modal {
             self.draw_add_source_modal(ui.ctx(), config, history, displays, windows, &mut signals);
         }
@@ -902,11 +899,17 @@ impl StudioUiState {
                                     return;
                                 }
 
-                                let reserved = if is_selected { 108.0 } else { 86.0 };
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+                                let micro_w = 18.0;
+                                let micro_sz = Vec2::new(micro_w, 20.0);
+                                let btn_count = if is_selected { 6.0 } else { 5.0 };
+                                let reserved = btn_count * (micro_w + 2.0) + 4.0;
                                 let label_w = (ui.available_width() - reserved).max(40.0);
+
                                 let name_resp = ui.add(
                                     egui::Button::new(
-                                        RichText::new(format!("{tag} {}", truncate(&layer_name, 13)))
+                                        RichText::new(format!("{tag} {}", truncate(&layer_name, 14)))
                                             .size(11.5)
                                             .color(if t.visible {
                                                 theme::TEXT_PRIMARY
@@ -922,50 +925,68 @@ impl StudioUiState {
                                     self.selected_layer_id = Some(layer_id.clone());
                                 }
 
-                                if is_selected
-                                    && ui.small_button("✎").on_hover_text("Renombrar capa").clicked()
-                                {
-                                    self.renaming_layer_id = Some(layer_id.clone());
-                                    self.renaming_scene_id = None;
-                                    self.rename_buffer = layer_name.clone();
-                                    self.rename_needs_focus = true;
-                                }
-
-                                if ui
-                                    .small_button("↑")
-                                    .on_hover_text("Subir capa")
-                                    .clicked()
-                                    && rev_i + 1 < count
-                                {
-                                    move_action = Some((rev_i, 1));
-                                }
-                                if ui
-                                    .small_button("↓")
-                                    .on_hover_text("Bajar capa")
-                                    .clicked()
-                                    && rev_i > 0
-                                {
-                                    move_action = Some((rev_i, -1));
-                                }
-                                if ui
-                                    .small_button(if t.locked { "L" } else { "·" })
-                                    .on_hover_text("Bloquear capa")
-                                    .clicked()
-                                {
-                                    t.locked = !t.locked;
-                                    signals.config_dirty = true;
-                                }
-                                if ui
-                                    .small_button(if t.visible { "V" } else { "-" })
-                                    .on_hover_text("Mostrar u ocultar capa")
-                                    .clicked()
-                                {
-                                    t.visible = !t.visible;
-                                    signals.config_dirty = true;
-                                }
-                                if ui.small_button("×").on_hover_text("Eliminar capa").clicked() {
-                                    remove_idx = Some(rev_i);
-                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if ui
+                                            .add_sized(micro_sz, egui::Button::new("×"))
+                                            .on_hover_text("Eliminar capa")
+                                            .clicked()
+                                        {
+                                            remove_idx = Some(rev_i);
+                                        }
+                                        if ui
+                                            .add_sized(
+                                                micro_sz,
+                                                egui::Button::new(if t.visible { "V" } else { "-" }),
+                                            )
+                                            .on_hover_text("Mostrar u ocultar capa")
+                                            .clicked()
+                                        {
+                                            t.visible = !t.visible;
+                                            signals.config_dirty = true;
+                                        }
+                                        if ui
+                                            .add_sized(
+                                                micro_sz,
+                                                egui::Button::new(if t.locked { "L" } else { "·" }),
+                                            )
+                                            .on_hover_text("Bloquear capa")
+                                            .clicked()
+                                        {
+                                            t.locked = !t.locked;
+                                            signals.config_dirty = true;
+                                        }
+                                        if ui
+                                            .add_sized(micro_sz, egui::Button::new("↓"))
+                                            .on_hover_text("Bajar capa")
+                                            .clicked()
+                                            && rev_i > 0
+                                        {
+                                            move_action = Some((rev_i, -1));
+                                        }
+                                        if ui
+                                            .add_sized(micro_sz, egui::Button::new("↑"))
+                                            .on_hover_text("Subir capa")
+                                            .clicked()
+                                            && rev_i + 1 < count
+                                        {
+                                            move_action = Some((rev_i, 1));
+                                        }
+                                        if is_selected
+                                            && ui
+                                                .add_sized(micro_sz, egui::Button::new("✎"))
+                                                .on_hover_text("Renombrar capa")
+                                                .clicked()
+                                        {
+                                            self.renaming_layer_id = Some(layer_id.clone());
+                                            self.renaming_scene_id = None;
+                                            self.rename_buffer = layer_name.clone();
+                                            self.rename_needs_focus = true;
+                                        }
+                                    },
+                                );
                             });
                         });
                 }
@@ -1586,7 +1607,12 @@ impl StudioUiState {
             .inner_margin(Margin::symmetric(8, 5))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if is_live {
+                    let badge = if telemetry.active_nvenc_sessions > 0 {
+                        format!("NVENC ×{}", telemetry.active_nvenc_sessions)
+                    } else {
+                        "NVENC DX11".to_string()
+                    };
+                    let (status_text, status_color, mono) = if is_live {
                         let drop_col = if stream_stats.total_dropped_frames > 0 {
                             theme::WARN_AMBER
                         } else {
@@ -1606,29 +1632,19 @@ impl StudioUiState {
                                 stream_stats.total_dropped_frames
                             )
                         };
-                        ui.label(
-                            RichText::new(live_summary)
-                                .size(11.0)
-                                .monospace()
-                                .color(drop_col),
-                        );
+                        (live_summary, drop_col, true)
                     } else if is_rec {
                         let mb = recording_stats.bytes_written as f64 / (1024.0 * 1024.0);
-                        ui.label(
-                            RichText::new(format!(
+                        (
+                            format!(
                                 "{:.1} MB · {} frames",
                                 mb, recording_stats.video_frames
-                            ))
-                            .size(11.0)
-                            .monospace()
-                            .color(theme::OK_GREEN),
-                        );
+                            ),
+                            theme::OK_GREEN,
+                            true,
+                        )
                     } else if let Some(msg) = &self.status_banner {
-                        ui.label(
-                            RichText::new(truncate(msg, 32))
-                                .size(11.0)
-                                .color(theme::GAME_CYAN),
-                        );
+                        (msg.clone(), theme::GAME_CYAN, false)
                     } else {
                         let summary = match config.record_profile.mode {
                             RecordMode::IndependentCqp => format!(
@@ -1641,18 +1657,24 @@ impl StudioUiState {
                             ),
                             RecordMode::SharedStreamEco => "Modo Eco fMP4".to_string(),
                         };
-                        ui.label(
-                            RichText::new(summary)
-                                .size(11.0)
-                                .color(theme::TEXT_SECONDARY),
-                        );
-                    }
+                        (summary, theme::TEXT_SECONDARY, false)
+                    };
+
+                    let badge_reserve = 82.0;
+                    let left_w = (ui.available_width() - badge_reserve).max(40.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 16.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let mut rich = RichText::new(&status_text).size(11.0).color(status_color);
+                            if mono {
+                                rich = rich.monospace();
+                            }
+                            ui.add(egui::Label::new(rich).truncate())
+                                .on_hover_text(&status_text);
+                        },
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let badge = if telemetry.active_nvenc_sessions > 0 {
-                            format!("NVENC ×{}", telemetry.active_nvenc_sessions)
-                        } else {
-                            "NVENC DX11".to_string()
-                        };
                         ui.label(
                             RichText::new(badge)
                                 .size(10.5)
@@ -1671,10 +1693,8 @@ impl StudioUiState {
         });
         if let Some(err) = active_err {
             ui.add_space(3.0);
-            ui.label(
-                RichText::new(truncate(err, 44))
-                    .size(10.5)
-                    .color(theme::LIVE_RED),
+            ui.add(
+                egui::Label::new(RichText::new(err).size(10.5).color(theme::LIVE_RED)).truncate(),
             )
             .on_hover_text(err);
         }
@@ -2029,16 +2049,14 @@ impl StudioUiState {
         windows: &[WindowInfo],
         signals: &mut UiSignals,
     ) {
-        let mut open = self.show_add_source_modal;
         let mut added_layer: Option<Layer> = None;
 
-        egui::Window::new("Añadir fuente a la escena")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(Vec2::new(440.0, 400.0))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
+        let should_close = show_studio_modal(
+            ctx,
+            "modal_add_source",
+            "Añadir fuente a la escena",
+            450.0,
+            |ui| {
                 ui.label(RichText::new("Pantallas (WGC zero-copy)").strong().size(12.5));
                 for disp in displays {
                     if ui.button(format!("▣  {}", disp.label)).clicked() {
@@ -2069,7 +2087,7 @@ impl StudioUiState {
                 });
 
                 egui::ScrollArea::vertical()
-                    .max_height(160.0)
+                    .max_height(180.0)
                     .show(ui, |ui| {
                         for win in windows {
                             if ui.button(format!("◆  {}", truncate(&win.display_label(), 50))).clicked()
@@ -2133,7 +2151,8 @@ impl StudioUiState {
                         ));
                     }
                 });
-            });
+            },
+        );
 
         if let Some(layer) = added_layer {
             history.push_snapshot(config.clone());
@@ -2143,9 +2162,10 @@ impl StudioUiState {
             }
             self.selected_layer_id = Some(new_id);
             signals.config_dirty = true;
-            open = false;
+            self.show_add_source_modal = false;
+        } else if should_close {
+            self.show_add_source_modal = false;
         }
-        self.show_add_source_modal = open;
     }
 
     fn draw_add_audio_app_modal(
@@ -2155,16 +2175,14 @@ impl StudioUiState {
         audio_apps: &[AudioAppInfo],
         signals: &mut UiSignals,
     ) {
-        let mut open = self.show_add_audio_app_modal;
         let mut selected_app: Option<AudioAppInfo> = None;
 
-        egui::Window::new("Capturar audio por aplicación (WASAPI)")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(Vec2::new(430.0, 360.0))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
+        let should_close = show_studio_modal(
+            ctx,
+            "modal_add_audio_app",
+            "Capturar audio por aplicación (WASAPI)",
+            440.0,
+            |ui| {
                 ui.label(
                     RichText::new("Aísla el juego de Discord o Spotify en pistas separadas.")
                         .size(11.5)
@@ -2186,7 +2204,7 @@ impl StudioUiState {
 
                 let needle = self.audio_app_search.trim().to_ascii_lowercase();
                 egui::ScrollArea::vertical()
-                    .max_height(250.0)
+                    .max_height(260.0)
                     .show(ui, |ui| {
                         let filtered: Vec<&AudioAppInfo> = audio_apps
                             .iter()
@@ -2267,7 +2285,8 @@ impl StudioUiState {
                             ui.add_space(3.0);
                         }
                     });
-            });
+            },
+        );
 
         if let Some(app) = selected_app {
             config.audio_channels.push(AudioChannelConfig {
@@ -2285,9 +2304,10 @@ impl StudioUiState {
             });
             signals.config_dirty = true;
             signals.audio_channels_dirty = true;
-            open = false;
+            self.show_add_audio_app_modal = false;
+        } else if should_close {
+            self.show_add_audio_app_modal = false;
         }
-        self.show_add_audio_app_modal = open;
     }
 
     fn draw_destination_modal(
@@ -2318,7 +2338,6 @@ impl StudioUiState {
             }
         }
 
-        let mut open = true;
         let snapshot = config.clone();
         let mut changed = false;
         let mut delete_dest = false;
@@ -2327,13 +2346,12 @@ impl StudioUiState {
 
         let stream_profile = config.stream_profile.clone();
 
-        egui::Window::new("Configurar destino RTMP / RTMPS")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(Vec2::new(470.0, 315.0))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
+        let should_close = show_studio_modal(
+            ctx,
+            "modal_edit_dest",
+            "Configurar destino RTMP / RTMPS",
+            470.0,
+            |ui| {
                 if let Some(dest) = config.destinations.iter_mut().find(|d| d.id == dest_id) {
                     ui.horizontal(|ui| {
                         ui.label("Nombre:");
@@ -2545,7 +2563,7 @@ impl StudioUiState {
             history.push_snapshot(snapshot);
             signals.config_dirty = true;
         }
-        if !open {
+        if should_close {
             self.editing_dest_id = None;
             self.dest_show_key = false;
             self.dest_test_state = None;
@@ -2559,7 +2577,6 @@ impl StudioUiState {
         recording_active: bool,
         signals: &mut UiSignals,
     ) {
-        let mut open = self.show_close_confirm;
         let mut close_modal = false;
         let what = match (stream_active, recording_active) {
             (true, true) => "hay un directo y una grabación activos",
@@ -2568,13 +2585,12 @@ impl StudioUiState {
             (false, false) => "no hay sesiones activas",
         };
 
-        egui::Window::new("¿Detener y cerrar ZLive?")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(Vec2::new(390.0, 140.0))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
+        let should_close = show_studio_modal(
+            ctx,
+            "modal_close_confirm",
+            "¿Detener y cerrar ZLive?",
+            400.0,
+            |ui| {
                 ui.label(
                     RichText::new(format!(
                         "Actualmente {what}. Si cierras la ventana ahora, se detendrán de forma ordenada y se guardará el archivo fMP4."
@@ -2616,9 +2632,10 @@ impl StudioUiState {
                         }
                     });
                 });
-            });
+            },
+        );
 
-        self.show_close_confirm = open && !close_modal;
+        self.show_close_confirm = !(close_modal || should_close);
     }
 
     fn draw_settings_modal(
@@ -2630,24 +2647,27 @@ impl StudioUiState {
         telemetry: &EngineTelemetry,
         signals: &mut UiSignals,
     ) {
-        let mut open = self.show_settings;
         let snapshot = config.clone();
         let mut changed = false;
+        let mut close_clicked = false;
 
-        egui::Window::new("Ajustes de ZLive")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .fixed_size(Vec2::new(500.0, 520.0))
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
+        let should_close = show_studio_modal(
+            ctx,
+            "modal_settings",
+            "Ajustes de ZLive",
+            520.0,
+            |ui| {
+                ui.spacing_mut().slider_width = 170.0;
+                egui::ScrollArea::vertical()
+                    .max_height(520.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Hardware y Motor GPU").strong().size(13.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("Abrir carpeta de logs")
-                            .on_hover_text("Abre %APPDATA%\\ZLive\\ZLive\\logs")
+                            .on_hover_text("Abre %APPDATA%\\ZLive\\ZLive\\config\\logs")
                             .clicked()
                         {
                             signals.open_logs_folder = true;
@@ -2850,29 +2870,86 @@ impl StudioUiState {
                     }
                 });
                 });
-            });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Cerrar").color(theme::TEXT_PRIMARY))
+                                .fill(theme::BG_ELEVATED)
+                                .min_size(Vec2::new(96.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        close_clicked = true;
+                    }
+                });
+            },
+        );
 
         if changed {
             history.push_snapshot(snapshot);
             signals.config_dirty = true;
         }
-        self.show_settings = open;
+        self.show_settings = !(close_clicked || should_close);
     }
 }
 
-fn draw_modal_backdrop(ctx: &egui::Context) {
-    let screen = ctx.content_rect();
-    egui::Area::new(egui::Id::unique("zlive_modal_backdrop"))
-        .order(egui::Order::Middle)
-        .fixed_pos(screen.min)
+/// Renders a crisp Obsidian studio modal using `egui::Modal` (`Order::Foreground`),
+/// guaranteeing the dimmed backdrop stays BEHIND the modal, `ComboBox` popups stay on top,
+/// and `Escape`, clicking outside, or clicking `×` closes the dialog cleanly.
+/// Returns `true` when the user requested closing the modal.
+fn show_studio_modal(
+    ctx: &egui::Context,
+    id_salt: &str,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut closed_by_x = false;
+    let modal_resp = egui::Modal::new(egui::Id::unique(id_salt))
+        .backdrop_color(Color32::from_rgba_unmultiplied(5, 6, 10, 180))
+        .frame(
+            egui::Frame::new()
+                .fill(Color32::from_rgb(19, 22, 32))
+                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(18, 14)),
+        )
         .show(ctx, |ui| {
-            ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            ui.painter().rect_filled(
-                screen,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(5, 6, 10, 175),
-            );
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .size(14.5)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("×").size(13.0).color(theme::TEXT_SECONDARY),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .min_size(Vec2::new(24.0, 24.0)),
+                        )
+                        .on_hover_text("Cerrar (Esc)")
+                        .clicked()
+                    {
+                        closed_by_x = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(6.0);
+            body(ui);
         });
+
+    closed_by_x || (!modal_resp.any_popup_open && modal_resp.should_close())
 }
 
 fn draw_stereo_vu_bar(ui: &mut egui::Ui, peak_l: f32, peak_r: f32) {
