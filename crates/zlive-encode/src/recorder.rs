@@ -74,6 +74,7 @@ impl RecordingWriter {
         let join = thread::Builder::new()
             .name("zlive-fmp4-writer".to_string())
             .spawn(move || {
+                zlive_gpu::set_current_thread_background_priority();
                 info!(file = %path_log.display(), "Started crash-safe fMP4 recording writer");
                 loop {
                     let mut did_work = false;

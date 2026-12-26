@@ -32,7 +32,7 @@ impl StudioPane {
         match self {
             Self::Viewport => "Lienzo",
             Self::Scenes => "Escenas",
-            Self::Sources => "Capas / Fuentes",
+            Self::Sources => "Fuentes",
             Self::AudioMixer => "Mezclador de Audio",
             Self::Destinations => "Destinos",
             Self::ControlRoom => "Controles",

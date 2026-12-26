@@ -11,4 +11,7 @@ pub use egui_painter::{
     TEXTURE_ID_VERTICAL,
 };
 pub use nv12::{Nv12Converter, Nv12Surface};
-pub use platform::{SingleInstanceGuard, attach_parent_console};
+pub use platform::{
+    SingleInstanceGuard, attach_parent_console, set_current_thread_background_priority,
+    set_current_thread_high_priority,
+};

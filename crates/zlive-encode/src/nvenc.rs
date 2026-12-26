@@ -120,10 +120,15 @@ impl NvencDx11Encoder {
             VideoCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
             VideoCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
         };
-        let preset_guid = NV_ENC_PRESET_P4_GUID;
-        let tuning = match cfg.rate_control {
-            RateControlMode::Cbr { .. } => NV_ENC_TUNING_INFO_LOW_LATENCY,
-            RateControlMode::Cqp { .. } => NV_ENC_TUNING_INFO_HIGH_QUALITY,
+        let (preset_guid, tuning) = match cfg.rate_control {
+            RateControlMode::Cbr { .. } => {
+                (NV_ENC_PRESET_P4_GUID, NV_ENC_TUNING_INFO_LOW_LATENCY)
+            }
+            RateControlMode::Cqp { .. } => {
+                // P5 (Slow / High Quality) runs strictly on dedicated NVENC silicon (0% CUDA)
+                // for noticeably sharper fast-motion gameplay clips.
+                (NV_ENC_PRESET_P5_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY)
+            }
         };
 
         let get_preset_ex = self
@@ -176,7 +181,12 @@ impl NvencDx11Encoder {
                     qpInterB: q,
                     qpIntra: q.saturating_sub(1).max(10),
                 };
+                // Spatial AQ (hardware NVENC, zero CUDA) sharpens dark gradients, smokes & fast flicks.
                 enc_cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+                enc_cfg.rcParams.bitfields =
+                    NV_ENC_RC_PARAMS::enableAQ.insert(enc_cfg.rcParams.bitfields, 1);
+                enc_cfg.rcParams.bitfields =
+                    NV_ENC_RC_PARAMS::aqStrength.insert(enc_cfg.rcParams.bitfields, 8);
             }
         }
         // Keep CUDA lookahead off so gameplay 3D performance stays uncontended.

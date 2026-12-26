@@ -1,6 +1,9 @@
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
 use windows::core::PCWSTR;
 
@@ -10,6 +13,24 @@ pub fn attach_parent_console() {
     // SAFETY: Standard Win32 call; safely returns false if no parent console exists.
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// Raises the current worker thread to `THREAD_PRIORITY_HIGHEST` so real-time 60 Hz video
+/// capture, compositing, and NVENC submission are never preempted by high-FPS games.
+pub fn set_current_thread_high_priority() {
+    // SAFETY: Standard Win32 call operating strictly on the calling thread's pseudo-handle.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+}
+
+/// Lowers the current worker thread to `THREAD_PRIORITY_BELOW_NORMAL` so background disk I/O
+/// and fMP4 fragment flushes never contend with the capture/compositor loop or active games.
+pub fn set_current_thread_background_priority() {
+    // SAFETY: Standard Win32 call operating strictly on the calling thread's pseudo-handle.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
 }
 

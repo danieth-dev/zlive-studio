@@ -13,7 +13,7 @@ use zlive_audio::{
 use zlive_capture::{CaptureManager, DisplayInfo, WindowInfo, enumerate_displays, enumerate_windows};
 use zlive_core::{
     CanvasKind, EngineTelemetry, HORIZONTAL_HEIGHT, HORIZONTAL_WIDTH, Layer, RecordMode,
-    SourceKind, StudioConfig, VERTICAL_HEIGHT, VERTICAL_WIDTH, VideoCodec,
+    SourceKind, StudioConfig, VERTICAL_HEIGHT, VERTICAL_WIDTH, VideoCodec, ViewportMode,
 };
 use zlive_encode::{
     HardwareVideoEncoder, RateControlMode, RecordingStats, RecordingWriter, VideoEncoderConfig,
@@ -21,7 +21,7 @@ use zlive_encode::{
 };
 use zlive_gpu::{
     Compositor, DrawLayer, GpuContext, HighResFramePacer, Nv12Converter, Nv12Surface,
-    query_process_ram_mb,
+    query_process_ram_mb, set_current_thread_high_priority,
 };
 use zlive_stream::{
     CanvasStreamSpec, MultistreamManager, ParsedRtmpUrl, StreamStartConfig, StreamStats,
@@ -43,6 +43,7 @@ pub enum EngineCommand {
         layers: Vec<Layer>,
         fps: u32,
         game_mode: bool,
+        viewport_mode: ViewportMode,
     },
     TriggerFade {
         duration_ms: u32,
@@ -102,6 +103,7 @@ impl VideoEngineHandle {
             .unwrap_or_default();
         let initial_fps = initial_config.stream_profile.fps.clamp(30, 120);
         let initial_game_mode = initial_config.game_mode;
+        let initial_viewport_mode = initial_config.viewport_mode;
 
         let stop_bg = Arc::clone(&stop);
         let snap_bg = Arc::clone(&snapshot);
@@ -119,6 +121,7 @@ impl VideoEngineHandle {
                     initial_layers,
                     initial_fps,
                     initial_game_mode,
+                    initial_viewport_mode,
                     cmd_rx,
                     snap_bg,
                     stop_bg,
@@ -166,13 +169,20 @@ enum RecordingVideoSource {
 struct ActiveRecording {
     video_source: RecordingVideoSource,
     writer: RecordingWriter,
-    started_at: Option<Instant>,
-    nominal_frame_dur_100ns: i64,
-    last_pts_100ns: i64,
-    last_idr_at: Instant,
-    keyframe_interval: Duration,
+    fps: u32,
+    frame_index: u64,
+    gop_frames: u64,
     force_idr_next: bool,
     fallback_enc_cfg: VideoEncoderConfig,
+}
+
+impl ActiveRecording {
+    fn next_cfr_pts_and_dur(&self) -> (i64, i64) {
+        let fps = self.fps.max(1) as u128;
+        let pts = ((self.frame_index as u128 * 10_000_000) / fps) as i64;
+        let next_pts = (((self.frame_index + 1) as u128 * 10_000_000) / fps) as i64;
+        (pts, (next_pts - pts).max(1))
+    }
 }
 
 struct StreamEncoderSlot {
@@ -203,10 +213,12 @@ fn engine_thread_loop(
     mut layers: Vec<Layer>,
     mut target_fps: u32,
     mut game_mode: bool,
+    mut viewport_mode: ViewportMode,
     cmd_rx: mpsc::Receiver<EngineCommand>,
     snapshot: Arc<RwLock<EngineSnapshot>>,
     stop: Arc<AtomicBool>,
 ) {
+    set_current_thread_high_priority();
     let mut captures = CaptureManager::new();
     let pacer = HighResFramePacer::new().ok();
     let mut recording: Option<ActiveRecording> = None;
@@ -242,10 +254,12 @@ fn engine_thread_loop(
                     layers: next_layers,
                     fps,
                     game_mode: gm,
+                    viewport_mode: vm,
                 } => {
                     layers = next_layers;
                     target_fps = fps.clamp(30, 120);
                     game_mode = gm;
+                    viewport_mode = vm;
                     sizes_dirty = true;
                 }
                 EngineCommand::TriggerFade { duration_ms } => {
@@ -326,14 +340,16 @@ fn engine_thread_loop(
             }
         }
 
-        // 2. Capture (WGC) + Dual Composite (16:9 & 9:16) + Zero-Copy NV12 + NVENC (Record & Stream)
+        // 2. Capture (WGC) + Dual Composite (skip unused 9:16 when 16:9-only/Game Mode) + Zero-Copy NV12 + NVENC
         let work_start = Instant::now();
+        let need_v_nv12 = streaming.as_ref().is_some_and(|s| s.enc_v.is_some());
+        let render_vertical =
+            need_v_nv12 || (!game_mode && viewport_mode != ViewportMode::HorizontalOnly);
         captures.sync_and_poll(&gpu, &layers);
-        composite_scene(&gpu, &mut compositor, &captures, &layers);
+        composite_scene(&gpu, &mut compositor, &captures, &layers, render_vertical);
 
         let need_h_nv12 = recording.is_some()
             || streaming.as_ref().is_some_and(|s| s.enc_h.is_some());
-        let need_v_nv12 = streaming.as_ref().is_some_and(|s| s.enc_v.is_some());
 
         let h_surface = if need_h_nv12 {
             let surf = &nv12_h[nv12_h_index];
@@ -426,46 +442,30 @@ fn engine_thread_loop(
             }
         }
 
-        // 2b. Recording Encoding (Dedicated CQP/CBR or Shared Eco bitstream from Horizontal Stream)
+        // 2b. Recording Encoding (True CFR 60.000 fps Dedicated CQP or Shared Eco bitstream)
         if let Some(rec) = recording.as_mut() {
+            let (pts_100ns, duration_100ns) = rec.next_cfr_pts_and_dur();
             match &mut rec.video_source {
                 RecordingVideoSource::SharedFromStream => {
-                    if let Some(pkt) = shared_h_stream_pkt.take()
-                        && !rec.writer.try_send_video(pkt)
-                    {
-                        dropped_recording_total += 1;
-                        if let Some(st) = streaming.as_mut()
-                            && let Some(slot_h) = st.enc_h.as_mut()
-                        {
-                            slot_h.force_idr_next = true;
+                    if let Some(mut pkt) = shared_h_stream_pkt.take() {
+                        pkt.pts_100ns = pts_100ns;
+                        pkt.duration_100ns = duration_100ns;
+                        rec.frame_index += 1;
+                        if !rec.writer.try_send_video(pkt) {
+                            dropped_recording_total += 1;
+                            if let Some(st) = streaming.as_mut()
+                                && let Some(slot_h) = st.enc_h.as_mut()
+                            {
+                                slot_h.force_idr_next = true;
+                            }
                         }
                     }
                 }
                 RecordingVideoSource::Dedicated(encoder) => {
                     if let Some(surf_h) = h_surface {
-                        let pts_100ns = match rec.started_at {
-                            None => {
-                                rec.started_at = Some(Instant::now());
-                                0
-                            }
-                            Some(t0) => {
-                                let raw_pts = (t0.elapsed().as_nanos() / 100) as i64;
-                                raw_pts.max(rec.last_pts_100ns + 50_000)
-                            }
-                        };
-                        let duration_100ns = if rec.last_pts_100ns < 0 {
-                            rec.nominal_frame_dur_100ns
-                        } else {
-                            (pts_100ns - rec.last_pts_100ns).max(10_000)
-                        };
-                        rec.last_pts_100ns = pts_100ns;
-
-                        let idr_due = rec.last_idr_at.elapsed() >= rec.keyframe_interval;
-                        let force_idr = rec.force_idr_next || idr_due;
-                        if force_idr {
-                            rec.last_idr_at = Instant::now();
-                            rec.force_idr_next = false;
-                        }
+                        let force_idr =
+                            rec.force_idr_next || (rec.frame_index % rec.gop_frames == 0);
+                        rec.force_idr_next = false;
 
                         match encoder.encode_nv12_surface(
                             &gpu,
@@ -475,6 +475,7 @@ fn engine_thread_loop(
                             force_idr,
                         ) {
                             Ok(Some(pkt)) => {
+                                rec.frame_index += 1;
                                 if !rec.writer.try_send_video(pkt) {
                                     dropped_recording_total += 1;
                                     rec.force_idr_next = true;
@@ -567,7 +568,7 @@ fn engine_thread_loop(
             }
         }
 
-        // 4. Precision High-Res Waitable Timer pacing locked to target FPS grid
+        // 4. Precision High-Res Waitable Timer pacing locked to exact target FPS phase grid
         let active_pipeline = recording.is_some() || streaming.is_some();
         let period = frame_period(target_fps, active_pipeline, game_mode);
         next_tick += period;
@@ -579,7 +580,7 @@ fn engine_thread_loop(
             } else {
                 thread::sleep(wait);
             }
-        } else {
+        } else if now.saturating_duration_since(next_tick) > period * 2 {
             next_tick = now;
         }
     }
@@ -781,7 +782,7 @@ fn start_recording(
         ),
     };
 
-    let keyframe_secs = 1u32; // 1-second GOPs for rapid crash-safe disk flush & responsive seeking
+    let keyframe_secs = 2u32; // Aligned 2.000s GOPs (120 frames @ 60fps): optimal clip quality + instant seeking + crash-safe flush
     let enc_cfg = VideoEncoderConfig {
         width: HORIZONTAL_WIDTH,
         height: HORIZONTAL_HEIGHT,
@@ -840,15 +841,13 @@ fn start_recording(
 
     info!(file = %out_path.display(), backend, "Started 60 Hz dedicated recording");
 
-    let initial_dur_100ns = (10_000_000 / fps as i64).max(1);
+    let gop_frames = (fps as u64 * keyframe_secs as u64).max(1);
     let rec = ActiveRecording {
         video_source,
         writer,
-        started_at: None,
-        nominal_frame_dur_100ns: initial_dur_100ns,
-        last_pts_100ns: -1,
-        last_idr_at: Instant::now(),
-        keyframe_interval: Duration::from_secs(keyframe_secs as u64),
+        fps,
+        frame_index: 0,
+        gop_frames,
         force_idr_next: true,
         fallback_enc_cfg: enc_cfg,
     };
@@ -860,9 +859,14 @@ pub fn composite_scene(
     compositor: &mut Compositor,
     captures: &CaptureManager,
     layers: &[Layer],
+    render_vertical: bool,
 ) {
     let mut h_layers = Vec::with_capacity(layers.len());
-    let mut v_layers = Vec::with_capacity(layers.len());
+    let mut v_layers = if render_vertical {
+        Vec::with_capacity(layers.len())
+    } else {
+        Vec::new()
+    };
 
     for layer in layers {
         let (srv, tex_size, use_alpha) = captures.resolve_layer_texture(&layer.kind);
@@ -878,16 +882,20 @@ pub fn composite_scene(
             texture_size: tex_size,
             use_source_alpha: use_alpha,
         });
-        v_layers.push(DrawLayer {
-            transform: layer.vertical,
-            solid_color,
-            texture: srv,
-            texture_size: tex_size,
-            use_source_alpha: use_alpha,
-        });
+        if render_vertical {
+            v_layers.push(DrawLayer {
+                transform: layer.vertical,
+                solid_color,
+                texture: srv,
+                texture_size: tex_size,
+                use_source_alpha: use_alpha,
+            });
+        }
     }
 
     compositor.render_canvas(gpu, CanvasKind::Horizontal, &h_layers);
-    compositor.render_canvas(gpu, CanvasKind::Vertical, &v_layers);
+    if render_vertical {
+        compositor.render_canvas(gpu, CanvasKind::Vertical, &v_layers);
+    }
     gpu.flush();
 }

@@ -245,6 +245,12 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
 
     match mode {
         SelftestMode::Record => {
+            let args: Vec<String> = std::env::args().collect();
+            let keep_mp4 = args
+                .windows(2)
+                .find(|w| w[0] == "--keep-mp4")
+                .map(|w| std::path::PathBuf::from(&w[1]));
+
             let audio = Arc::new(AudioEngine::start(cfg.audio_channels.clone()));
             let mut engine_gpu = Arc::new(gpu);
             let ui_gpu = GpuContext::new(Some(engine_gpu.adapter_info().luid))?;
@@ -254,6 +260,7 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
 
             drop(captures);
             let mut rec_cfg = cfg.clone();
+            rec_cfg.game_mode = true; // Simulate real gameplay recording with Vertical skipped
             rec_cfg.record_profile.output_dir =
                 std::env::temp_dir().to_string_lossy().into_owned();
             let engine = VideoEngineHandle::spawn(
@@ -269,10 +276,10 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
             engine.send(EngineCommand::ToggleRecording {
                 config: Box::new(rec_cfg),
             });
-            std::thread::sleep(Duration::from_millis(2600));
+            std::thread::sleep(Duration::from_millis(4500));
             let snap_mid = engine.snapshot();
             engine.send(EngineCommand::StopRecording);
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(350));
             let rec_file = snap_mid.recording_stats.path.clone();
             let frames_written = snap_mid.recording_stats.video_frames;
             drop(engine);
@@ -292,15 +299,32 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                 raw.windows(4).any(|w| w == b"mehd"),
                 "MP4 must contain mehd header"
             );
+            assert!(
+                raw.windows(4).any(|w| w == b"colr"),
+                "MP4 must contain BT.709 colr box"
+            );
+            assert_eq!(
+                snap_mid.telemetry.dropped_frames, 0,
+                "expected 0 dropped frames during recording"
+            );
             println!(
-                "Real VideoEngineHandle 2.6s live recording -> {} ({file_bytes} bytes, ~{frames_written} video frames, mfra=true, fps={:.1})",
+                "Real VideoEngineHandle 4.5s True-CFR recording -> {} ({file_bytes} bytes, ~{frames_written} video frames, mfra=true, colr=true, fps={:.1}, gpu={:.2}ms, drop={})",
                 recorded_path.display(),
-                snap_mid.telemetry.compositor_fps
+                snap_mid.telemetry.compositor_fps,
+                snap_mid.telemetry.gpu_frame_ms,
+                snap_mid.telemetry.dropped_frames
             );
             assert!(
                 file_bytes > 50_000,
                 "recorded MP4 unexpectedly tiny ({file_bytes} bytes)"
             );
+            if let Some(dest) = keep_mp4 {
+                if let Some(parent) = dest.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::copy(&recorded_path, &dest)?;
+                println!("Kept proof MP4 at: {}", dest.display());
+            }
             let _ = std::fs::remove_file(&recorded_path);
         }
         SelftestMode::Stream => {
@@ -422,7 +446,7 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
             // Populate real WGC textures into the dual compositor
             for _ in 0..5 {
                 captures.sync_and_poll(&gpu, &active_layers);
-                composite_scene(&gpu, &mut compositor, &captures, &active_layers);
+                composite_scene(&gpu, &mut compositor, &captures, &active_layers, true);
                 std::thread::sleep(Duration::from_millis(16));
             }
 
@@ -697,7 +721,7 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
             let bench_start = Instant::now();
             for _ in 0..frames {
                 captures.sync_and_poll(&gpu, &active_layers);
-                composite_scene(&gpu, &mut compositor, &captures, &active_layers);
+                composite_scene(&gpu, &mut compositor, &captures, &active_layers, true);
             }
             let avg_ms = bench_start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
             println!(
@@ -984,6 +1008,7 @@ impl ZLiveApp {
                 layers,
                 fps: self.config.stream_profile.fps,
                 game_mode: self.config.game_mode,
+                viewport_mode: self.config.viewport_mode,
             });
             self.config_dirty_since = Some(Instant::now());
         }

@@ -1614,7 +1614,7 @@ impl StudioUiState {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Haz clic en una capa del lienzo o en\n«Capas / Fuentes» para ajustar posición,\nnitidez CAS, bordes o recorte.",
+                            "Haz clic en una capa del lienzo o en\n«Fuentes» para ajustar posición,\nnitidez CAS, bordes o recorte.",
                         )
                         .size(11.0)
                         .color(theme::TEXT_MUTED),
