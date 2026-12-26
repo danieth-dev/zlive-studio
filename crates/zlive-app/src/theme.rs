@@ -12,6 +12,8 @@ pub const BG_CARD: Color32 = Color32::from_rgb(12, 12, 15);         // #0C0C0F D
 pub const BG_PANEL: Color32 = Color32::from_rgb(17, 17, 20);        // #111114 Primary dock panels & top bar
 pub const BG_MODAL: Color32 = Color32::from_rgb(20, 20, 24);        // #141418 Foreground modal card
 pub const BG_ELEVATED: Color32 = Color32::from_rgb(24, 24, 29);     // #18181D Rows, cards, inputs & buttons
+pub const BG_ROW_SELECTED: Color32 = Color32::from_rgb(31, 21, 24); // #1F1518 Muted oxblood-charcoal selected row
+pub const BG_SEGMENT_ACTIVE: Color32 = Color32::from_rgb(36, 36, 44); // #24242C Calm neutral active segment
 pub const BG_HOVER: Color32 = Color32::from_rgb(34, 34, 41);        // #222229 Clean interactive hover
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 34, 40);   // #222228 Hairline dividers
 pub const BORDER_STRONG: Color32 = Color32::from_rgb(52, 52, 62);   // #34343E Control borders
@@ -211,6 +213,8 @@ mod tests {
         for (name, bg) in [
             ("BG_PANEL", BG_PANEL),
             ("BG_ELEVATED", BG_ELEVATED),
+            ("BG_ROW_SELECTED", BG_ROW_SELECTED),
+            ("BG_SEGMENT_ACTIVE", BG_SEGMENT_ACTIVE),
             ("BG_MODAL", BG_MODAL),
             ("ACCENT_SOFT", ACCENT_SOFT),
         ] {

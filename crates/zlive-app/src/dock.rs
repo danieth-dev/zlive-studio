@@ -100,7 +100,7 @@ pub fn obsidian_dock_style(egui_style: &egui::Style) -> Style {
     style.main_surface_border_rounding = CornerRadius::same(6);
 
     // Generous interactive separator hit width so resizing panes feels effortless like OBS.
-    style.separator.width = 4.0;
+    style.separator.width = 3.0;
     style.separator.extra_interact_width = 7.0;
     style.separator.color_idle = theme::BG_CANVAS;
     style.separator.color_hovered = theme::ACCENT;
@@ -128,8 +128,8 @@ pub fn obsidian_dock_style(egui_style: &egui::Style) -> Style {
     style.tab.tab_body.inner_margin = Margin::same(8);
 
     style.tab.active.bg_fill = theme::BG_PANEL;
-    style.tab.active.text_color = theme::TEXT_PRIMARY;
-    style.tab.active.outline_color = theme::BORDER_STRONG;
+    style.tab.active.text_color = theme::TEXT_SECONDARY;
+    style.tab.active.outline_color = theme::BORDER_SUBTLE;
     style.tab.active.corner_radius = CornerRadius {
         nw: 5,
         ne: 5,
@@ -137,9 +137,9 @@ pub fn obsidian_dock_style(egui_style: &egui::Style) -> Style {
         se: 0,
     };
 
-    style.tab.focused.bg_fill = theme::ACCENT_SOFT;
+    style.tab.focused.bg_fill = theme::BG_PANEL;
     style.tab.focused.text_color = theme::TEXT_PRIMARY;
-    style.tab.focused.outline_color = theme::ACCENT;
+    style.tab.focused.outline_color = theme::BORDER_STRONG;
     style.tab.focused.corner_radius = CornerRadius {
         nw: 5,
         ne: 5,

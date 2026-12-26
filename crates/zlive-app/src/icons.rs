@@ -34,6 +34,8 @@ pub enum IconKind {
     Sliders,
     Gamepad,
     Check,
+    LayoutHorizontal,
+    LayoutVertical,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: IconKind, color: Color32) {
@@ -342,6 +344,22 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: IconKind, color: Color32)
                 vec![p(0.20, 0.52), p(0.42, 0.74), p(0.82, 0.28)],
                 st,
             ));
+        }
+        IconKind::LayoutHorizontal => {
+            for y in [0.26, 0.50, 0.74] {
+                painter.line_segment([p(0.16, y), p(0.84, y)], st);
+            }
+            painter.circle_filled(p(0.66, 0.26), s * 0.08, color);
+            painter.circle_filled(p(0.40, 0.50), s * 0.08, color);
+            painter.circle_filled(p(0.58, 0.74), s * 0.08, color);
+        }
+        IconKind::LayoutVertical => {
+            for x in [0.26, 0.50, 0.74] {
+                painter.line_segment([p(x, 0.16), p(x, 0.84)], st);
+            }
+            painter.circle_filled(p(0.26, 0.34), s * 0.08, color);
+            painter.circle_filled(p(0.50, 0.62), s * 0.08, color);
+            painter.circle_filled(p(0.74, 0.44), s * 0.08, color);
         }
     }
 }

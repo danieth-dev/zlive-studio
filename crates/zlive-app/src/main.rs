@@ -510,7 +510,7 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                 Ok(())
             };
 
-            // Proof 1: Default Obsidian Crimson (Negro & Rojo) 7-pane workspace
+            // Proof 1: Default Meld x OBS Obsidian Crimson 2.0 layout (single X, calm red scarcity, precision faders)
             for _ in 0..3 {
                 render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
             }
@@ -520,7 +520,7 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                 &mut ui_cfg,
                 &mut history,
                 vec![],
-                Some(&out_dir.join("proof_1_obsidian_crimson_default.png")),
+                Some(&out_dir.join("proof_1_meld_obs_default.png")),
             )?;
 
             // Proof 2: Layer selected on canvas (crimson handles, non-overlapping bottom bar, active Inspector)
@@ -543,7 +543,8 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                 Some(&out_dir.join("proof_2_canvas_selected_and_inspector.png")),
             )?;
 
-            // Proof 3: Active LIVE (2 destinations) + Recording (HEVC CQP 19) state
+            // Proof 3: Active LIVE (2 destinations) + Recording + OBS 31 Vertical Console Audio Mixer
+            ui_state.audio_mixer_vertical = true;
             let mut live_cfg = ui_cfg.clone();
             let mut live_dests = Vec::new();
             for (i, d) in live_cfg.destinations.iter_mut().enumerate() {
@@ -626,11 +627,12 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                     let rgba = offscreen.readback_rgba(&gpu)?;
                     let img = image::RgbaImage::from_raw(1600, 900, rgba)
                         .ok_or_else(|| anyhow!("failed constructing RgbaImage"))?;
-                    let p = out_dir.join("proof_3_live_and_recording_state.png");
+                    let p = out_dir.join("proof_3_live_and_vertical_mixer.png");
                     img.save(&p)?;
                     println!("Saved UI proof screenshot: {}", p.display());
                 }
             }
+            ui_state.audio_mixer_vertical = false;
 
             // Proof 4: Tabbed Ajustes de ZLive modal (Stream tab active, zero cutoff)
             ui_state.dock_state = dock::default_dock_state();

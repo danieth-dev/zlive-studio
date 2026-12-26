@@ -483,11 +483,11 @@ impl CanvasInteractionState {
             rect.expand(1.0),
             CornerRadius::same(4),
             Stroke::new(
-                if is_active { 1.5 } else { 1.0 },
+                1.0,
                 if is_active {
-                    theme::ACCENT
-                } else {
                     theme::BORDER_STRONG
+                } else {
+                    theme::BORDER_SUBTLE
                 },
             ),
             StrokeKind::Outside,

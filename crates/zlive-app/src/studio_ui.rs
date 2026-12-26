@@ -92,6 +92,7 @@ pub struct StudioUiState {
     pub last_settings_modal_rect: Option<Rect>,
     pub inspector_tab: InspectorTab,
     pub settings_tab: SettingsTab,
+    pub audio_mixer_vertical: bool,
     pub show_settings: bool,
     pub show_add_source_modal: bool,
     pub show_add_audio_app_modal: bool,
@@ -120,6 +121,7 @@ impl Default for StudioUiState {
             last_settings_modal_rect: None,
             inspector_tab: InspectorTab::Transform,
             settings_tab: SettingsTab::General,
+            audio_mixer_vertical: false,
             show_settings: false,
             show_add_source_modal: false,
             show_add_audio_app_modal: false,
@@ -236,7 +238,7 @@ impl StudioUiState {
                     .draggable_separator_junctions(!viewer.config.dock_locked)
                     .show_close_buttons(!viewer.config.dock_locked)
                     .show_leaf_collapse_buttons(false)
-                    .show_leaf_close_all_buttons(!viewer.config.dock_locked)
+                    .show_leaf_close_all_buttons(false)
                     .tab_context_menus(!viewer.config.dock_locked)
                     .window_bounds(dock_bounds)
                     .show_inside(ui, &mut viewer);
@@ -444,17 +446,29 @@ impl StudioUiState {
                                 RichText::new(label).size(11.5).color(theme::TEXT_SECONDARY)
                             })
                             .fill(if active {
-                                theme::ACCENT_SOFT
+                                theme::BG_SEGMENT_ACTIVE
                             } else {
                                 Color32::TRANSPARENT
                             })
                             .stroke(if active {
-                                Stroke::new(1.0, theme::ACCENT)
+                                Stroke::new(1.0, theme::BORDER_STRONG)
                             } else {
                                 Stroke::NONE
                             })
                             .min_size(Vec2::new(0.0, 22.0));
-                            if ui.add(btn).clicked() {
+                            let resp = ui.add(btn);
+                            if active {
+                                let r = resp.rect;
+                                ui.painter().rect_filled(
+                                    Rect::from_min_max(
+                                        pos2(r.left() + 6.0, r.bottom() - 2.0),
+                                        pos2(r.right() - 6.0, r.bottom()),
+                                    ),
+                                    CornerRadius::same(1),
+                                    theme::ACCENT,
+                                );
+                            }
+                            if resp.clicked() {
                                 config.viewport_mode = mode;
                                 match mode {
                                     ViewportMode::HorizontalOnly => {
@@ -777,11 +791,11 @@ impl StudioUiState {
                     ui,
                     IconKind::Plus,
                     "Nueva",
-                    theme::ACCENT_TEXT,
-                    theme::ACCENT_TEXT,
-                    theme::ACCENT_SOFT,
-                    theme::ACCENT_SOFT_HOVER,
-                    Stroke::new(1.0, theme::ACCENT),
+                    theme::ACCENT,
+                    theme::TEXT_PRIMARY,
+                    theme::BG_ELEVATED,
+                    theme::BG_HOVER,
+                    Stroke::new(1.0, theme::BORDER_STRONG),
                     vec2(0.0, 22.0),
                 )
                 .on_hover_text("Crear nueva escena")
@@ -902,20 +916,22 @@ impl StudioUiState {
                         continue;
                     }
 
-                    // Custom left-aligned scene row with crimson active rail
+                    // Custom left-aligned scene row (Meld Studio hover-clean + muted oxblood rail)
                     let row_w = ui.available_width();
                     let row_h = 30.0;
-                    let (row_rect, row_bg_resp) =
+                    let (row_rect, _) =
                         ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+                    let row_hovered = ui.rect_contains_pointer(row_rect);
+                    let show_actions = is_active || row_hovered;
                     let bg_fill = if is_active {
-                        theme::ACCENT_SOFT
-                    } else if row_bg_resp.hovered() {
+                        theme::BG_ROW_SELECTED
+                    } else if row_hovered {
                         theme::BG_HOVER
                     } else {
                         theme::BG_ELEVATED
                     };
                     let stroke = if is_active {
-                        Stroke::new(1.0, theme::ACCENT)
+                        Stroke::new(1.0, theme::BORDER_STRONG)
                     } else {
                         Stroke::new(1.0, theme::BORDER_SUBTLE)
                     };
@@ -923,8 +939,8 @@ impl StudioUiState {
                         .rect(row_rect, CornerRadius::same(6), bg_fill, stroke, StrokeKind::Inside);
                     if is_active {
                         let rail = Rect::from_min_max(
-                            row_rect.left_top() + vec2(0.0, 4.0),
-                            pos2(row_rect.left() + 3.0, row_rect.bottom() - 4.0),
+                            row_rect.left_top() + vec2(0.0, 5.0),
+                            pos2(row_rect.left() + 2.5, row_rect.bottom() - 5.0),
                         );
                         ui.painter()
                             .rect_filled(rail, CornerRadius::same(2), theme::ACCENT);
@@ -934,8 +950,12 @@ impl StudioUiState {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
-                            let actions_w = (if is_active { 22.0 } else { 0.0 })
-                                + (if scenes_len > 1 { 22.0 } else { 0.0 });
+                            let actions_w = if show_actions {
+                                (if is_active { 22.0 } else { 0.0 })
+                                    + (if scenes_len > 1 { 22.0 } else { 0.0 })
+                            } else {
+                                0.0
+                            };
                             let click_w = (ui.available_width() - actions_w - 4.0).max(50.0);
                             let (click_r, click_resp) =
                                 ui.allocate_exact_size(vec2(click_w, 22.0), Sense::click());
@@ -944,12 +964,12 @@ impl StudioUiState {
                             }
                             let dot_c = pos2(click_r.left() + 4.0, click_r.center().y);
                             if is_active {
-                                ui.painter().circle_filled(dot_c, 3.2, theme::ACCENT);
+                                ui.painter().circle_filled(dot_c, 3.0, theme::ACCENT);
                             } else {
                                 ui.painter().circle_stroke(
                                     dot_c,
-                                    3.0,
-                                    Stroke::new(1.2, theme::TEXT_MUTED),
+                                    2.8,
+                                    Stroke::new(1.1, theme::TEXT_MUTED),
                                 );
                             }
                             let text_max_w = (click_r.width() - 36.0).max(20.0);
@@ -1002,47 +1022,49 @@ impl StudioUiState {
                                 theme::TEXT_MUTED,
                             );
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    if scenes_len > 1
-                                        && icon_button(
-                                            ui,
-                                            IconKind::Close,
-                                            vec2(20.0, 20.0),
-                                            theme::TEXT_MUTED,
-                                            theme::LIVE_RED,
-                                            Color32::TRANSPARENT,
-                                            theme::LIVE_BG,
-                                            Stroke::NONE,
-                                            "Eliminar escena",
-                                        )
-                                        .clicked()
-                                    {
-                                        delete_scene_id = Some(scene.id.clone());
-                                    }
-                                    if is_active
-                                        && icon_button(
-                                            ui,
-                                            IconKind::Edit,
-                                            vec2(20.0, 20.0),
-                                            theme::ACCENT_TEXT,
-                                            theme::TEXT_PRIMARY,
-                                            Color32::TRANSPARENT,
-                                            theme::ACCENT_SOFT_HOVER,
-                                            Stroke::NONE,
-                                            "Renombrar escena",
-                                        )
-                                        .clicked()
-                                    {
-                                        self.renaming_scene_id = Some(scene.id.clone());
-                                        self.renaming_layer_id = None;
-                                        self.rename_buffer = scene.name.clone();
-                                        self.rename_needs_focus = true;
-                                    }
-                                },
-                            );
+                            if show_actions {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                        if scenes_len > 1
+                                            && icon_button(
+                                                ui,
+                                                IconKind::Close,
+                                                vec2(20.0, 20.0),
+                                                theme::TEXT_MUTED,
+                                                theme::LIVE_RED,
+                                                Color32::TRANSPARENT,
+                                                theme::LIVE_BG,
+                                                Stroke::NONE,
+                                                "Eliminar escena",
+                                            )
+                                            .clicked()
+                                        {
+                                            delete_scene_id = Some(scene.id.clone());
+                                        }
+                                        if is_active
+                                            && icon_button(
+                                                ui,
+                                                IconKind::Edit,
+                                                vec2(20.0, 20.0),
+                                                theme::TEXT_SECONDARY,
+                                                theme::TEXT_PRIMARY,
+                                                Color32::TRANSPARENT,
+                                                theme::BG_HOVER,
+                                                Stroke::NONE,
+                                                "Renombrar escena",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.renaming_scene_id = Some(scene.id.clone());
+                                            self.renaming_layer_id = None;
+                                            self.rename_buffer = scene.name.clone();
+                                            self.rename_needs_focus = true;
+                                        }
+                                    },
+                                );
+                            }
                         });
                     });
                 }
@@ -1084,41 +1106,48 @@ impl StudioUiState {
             signals.config_dirty = true;
         }
 
-        // Transition footer pinned cleanly at bottom
+        // Transition footer pinned cleanly at bottom (mode toggle + duration cycle)
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Transición").size(11.0).color(theme::TEXT_MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     let is_fade = config.transition == TransitionKind::Fade;
-                    let pill = egui::Button::new(theme::mono(
-                        if is_fade {
-                            format!("Fade · {}ms", config.transition_ms)
-                        } else {
-                            "Corte directo".to_string()
-                        },
-                        10.5,
-                        if is_fade {
-                            theme::ACCENT_TEXT
-                        } else {
-                            theme::TEXT_SECONDARY
-                        },
-                    ))
-                    .fill(if is_fade {
-                        theme::ACCENT_SOFT
+                    if is_fade {
+                        let dur_btn = egui::Button::new(theme::mono(
+                            format!("{}ms", config.transition_ms),
+                            10.0,
+                            theme::TEXT_PRIMARY,
+                        ))
+                        .fill(theme::BG_ELEVATED)
+                        .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                        .min_size(vec2(0.0, 20.0));
+                        if ui
+                            .add(dur_btn)
+                            .on_hover_text("Cambiar duración (150 / 300 / 500 / 750 ms)")
+                            .clicked()
+                        {
+                            config.transition_ms = match config.transition_ms {
+                                d if d < 225 => 300,
+                                d if d < 400 => 500,
+                                d if d < 625 => 750,
+                                _ => 150,
+                            };
+                            signals.config_dirty = true;
+                        }
+                    }
+                    let mode_btn = egui::Button::new(RichText::new(if is_fade {
+                        "Fade"
                     } else {
-                        theme::BG_ELEVATED
+                        "Corte"
                     })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if is_fade {
-                            theme::ACCENT
-                        } else {
-                            theme::BORDER_SUBTLE
-                        },
-                    ))
+                    .size(10.5)
+                    .color(theme::TEXT_PRIMARY))
+                    .fill(theme::BG_ELEVATED)
+                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
                     .min_size(vec2(0.0, 20.0));
                     if ui
-                        .add(pill)
+                        .add(mode_btn)
                         .on_hover_text("Alternar entre transición suave (Fade) y corte directo")
                         .clicked()
                     {
@@ -1156,12 +1185,12 @@ impl StudioUiState {
                 CanvasKind::Vertical => "9:16",
             };
             egui::Frame::new()
-                .fill(theme::ACCENT_SOFT)
-                .stroke(Stroke::new(1.0, theme::ACCENT))
+                .fill(theme::BG_ELEVATED)
+                .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::symmetric(6, 2))
                 .show(ui, |ui| {
-                    ui.label(theme::mono(scope_label, 10.0, theme::ACCENT_TEXT));
+                    ui.label(theme::mono(scope_label, 10.0, theme::TEXT_SECONDARY));
                 });
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1170,11 +1199,11 @@ impl StudioUiState {
                     ui,
                     IconKind::Plus,
                     "Fuente",
-                    theme::ACCENT_TEXT,
-                    theme::ACCENT_TEXT,
-                    theme::ACCENT_SOFT,
-                    theme::ACCENT_SOFT_HOVER,
-                    Stroke::new(1.0, theme::ACCENT),
+                    theme::ACCENT,
+                    theme::TEXT_PRIMARY,
+                    theme::BG_ELEVATED,
+                    theme::BG_HOVER,
+                    Stroke::new(1.0, theme::BORDER_STRONG),
                     vec2(0.0, 22.0),
                 )
                 .on_hover_text("Añadir pantalla, juego, imagen o fondo")
@@ -1309,17 +1338,19 @@ impl StudioUiState {
 
                     let row_w = ui.available_width();
                     let row_h = 30.0;
-                    let (row_rect, row_bg_resp) =
+                    let (row_rect, _) =
                         ui.allocate_exact_size(vec2(row_w, row_h), Sense::hover());
+                    let row_hovered = ui.rect_contains_pointer(row_rect);
+                    let show_hover_tools = is_selected || row_hovered;
                     let bg_fill = if is_selected {
-                        theme::ACCENT_SOFT
-                    } else if row_bg_resp.hovered() {
+                        theme::BG_ROW_SELECTED
+                    } else if row_hovered {
                         theme::BG_HOVER
                     } else {
                         theme::BG_ELEVATED
                     };
                     let stroke = if is_selected {
-                        Stroke::new(1.0, theme::ACCENT)
+                        Stroke::new(1.0, theme::BORDER_STRONG)
                     } else {
                         Stroke::new(1.0, theme::BORDER_SUBTLE)
                     };
@@ -1327,8 +1358,8 @@ impl StudioUiState {
                         .rect(row_rect, CornerRadius::same(6), bg_fill, stroke, StrokeKind::Inside);
                     if is_selected {
                         let rail = Rect::from_min_max(
-                            row_rect.left_top() + vec2(0.0, 4.0),
-                            pos2(row_rect.left() + 3.0, row_rect.bottom() - 4.0),
+                            row_rect.left_top() + vec2(0.0, 5.0),
+                            pos2(row_rect.left() + 2.5, row_rect.bottom() - 5.0),
                         );
                         ui.painter()
                             .rect_filled(rail, CornerRadius::same(2), theme::ACCENT);
@@ -1339,8 +1370,14 @@ impl StudioUiState {
                         ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             let btn_sz = vec2(18.0, 20.0);
-                            let btn_count = if is_selected { 6.0 } else { 5.0 };
-                            let reserved = btn_count * (btn_sz.x + 2.0) + 4.0;
+                            let visible_btn_count = if show_hover_tools {
+                                if is_selected { 6.0 } else { 5.0 }
+                            } else if t.locked {
+                                2.0
+                            } else {
+                                1.0
+                            };
+                            let reserved = visible_btn_count * (btn_sz.x + 2.0) + 4.0;
                             let click_w = (ui.available_width() - reserved).max(38.0);
 
                             let (click_r, click_resp) =
@@ -1387,18 +1424,19 @@ impl StudioUiState {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 1.5;
-                                    if icon_button(
-                                        ui,
-                                        IconKind::Close,
-                                        btn_sz,
-                                        theme::TEXT_MUTED,
-                                        theme::LIVE_RED,
-                                        Color32::TRANSPARENT,
-                                        theme::LIVE_BG,
-                                        Stroke::NONE,
-                                        "Eliminar capa",
-                                    )
-                                    .clicked()
+                                    if show_hover_tools
+                                        && icon_button(
+                                            ui,
+                                            IconKind::Close,
+                                            btn_sz,
+                                            theme::TEXT_MUTED,
+                                            theme::LIVE_RED,
+                                            Color32::TRANSPARENT,
+                                            theme::LIVE_BG,
+                                            Stroke::NONE,
+                                            "Eliminar capa",
+                                        )
+                                        .clicked()
                                     {
                                         remove_idx = Some(rev_i);
                                     }
@@ -1430,84 +1468,87 @@ impl StudioUiState {
                                         t.visible = !t.visible;
                                         signals.config_dirty = true;
                                     }
-                                    if icon_button(
-                                        ui,
-                                        if t.locked {
-                                            IconKind::Lock
-                                        } else {
-                                            IconKind::Unlock
-                                        },
-                                        btn_sz,
-                                        if t.locked {
-                                            theme::WARN_AMBER
-                                        } else {
-                                            theme::TEXT_MUTED
-                                        },
-                                        theme::WARN_AMBER,
-                                        Color32::TRANSPARENT,
-                                        theme::BG_HOVER,
-                                        Stroke::NONE,
-                                        if t.locked {
-                                            "Desbloquear capa"
-                                        } else {
-                                            "Bloquear capa"
-                                        },
-                                    )
-                                    .clicked()
+                                    if (t.locked || show_hover_tools)
+                                        && icon_button(
+                                            ui,
+                                            if t.locked {
+                                                IconKind::Lock
+                                            } else {
+                                                IconKind::Unlock
+                                            },
+                                            btn_sz,
+                                            if t.locked {
+                                                theme::WARN_AMBER
+                                            } else {
+                                                theme::TEXT_MUTED
+                                            },
+                                            theme::WARN_AMBER,
+                                            Color32::TRANSPARENT,
+                                            theme::BG_HOVER,
+                                            Stroke::NONE,
+                                            if t.locked {
+                                                "Desbloquear capa"
+                                            } else {
+                                                "Bloquear capa"
+                                            },
+                                        )
+                                        .clicked()
                                     {
                                         t.locked = !t.locked;
                                         signals.config_dirty = true;
                                     }
-                                    if icon_button(
-                                        ui,
-                                        IconKind::ChevronDown,
-                                        btn_sz,
-                                        theme::TEXT_MUTED,
-                                        theme::TEXT_PRIMARY,
-                                        Color32::TRANSPARENT,
-                                        theme::BG_HOVER,
-                                        Stroke::NONE,
-                                        "Bajar capa",
-                                    )
-                                    .clicked()
-                                        && rev_i > 0
-                                    {
-                                        move_action = Some((rev_i, -1));
-                                    }
-                                    if icon_button(
-                                        ui,
-                                        IconKind::ChevronUp,
-                                        btn_sz,
-                                        theme::TEXT_MUTED,
-                                        theme::TEXT_PRIMARY,
-                                        Color32::TRANSPARENT,
-                                        theme::BG_HOVER,
-                                        Stroke::NONE,
-                                        "Subir capa",
-                                    )
-                                    .clicked()
-                                        && rev_i + 1 < count
-                                    {
-                                        move_action = Some((rev_i, 1));
-                                    }
-                                    if is_selected
-                                        && icon_button(
+                                    if show_hover_tools {
+                                        if icon_button(
                                             ui,
-                                            IconKind::Edit,
+                                            IconKind::ChevronDown,
                                             btn_sz,
-                                            theme::ACCENT_TEXT,
+                                            theme::TEXT_MUTED,
                                             theme::TEXT_PRIMARY,
                                             Color32::TRANSPARENT,
-                                            theme::ACCENT_SOFT_HOVER,
+                                            theme::BG_HOVER,
                                             Stroke::NONE,
-                                            "Renombrar capa",
+                                            "Bajar capa",
                                         )
                                         .clicked()
-                                    {
-                                        self.renaming_layer_id = Some(layer_id.clone());
-                                        self.renaming_scene_id = None;
-                                        self.rename_buffer = layer_name.clone();
-                                        self.rename_needs_focus = true;
+                                            && rev_i > 0
+                                        {
+                                            move_action = Some((rev_i, -1));
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            IconKind::ChevronUp,
+                                            btn_sz,
+                                            theme::TEXT_MUTED,
+                                            theme::TEXT_PRIMARY,
+                                            Color32::TRANSPARENT,
+                                            theme::BG_HOVER,
+                                            Stroke::NONE,
+                                            "Subir capa",
+                                        )
+                                        .clicked()
+                                            && rev_i + 1 < count
+                                        {
+                                            move_action = Some((rev_i, 1));
+                                        }
+                                        if is_selected
+                                            && icon_button(
+                                                ui,
+                                                IconKind::Edit,
+                                                btn_sz,
+                                                theme::TEXT_SECONDARY,
+                                                theme::TEXT_PRIMARY,
+                                                Color32::TRANSPARENT,
+                                                theme::BG_HOVER,
+                                                Stroke::NONE,
+                                                "Renombrar capa",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.renaming_layer_id = Some(layer_id.clone());
+                                            self.renaming_scene_id = None;
+                                            self.rename_buffer = layer_name.clone();
+                                            self.rename_needs_focus = true;
+                                        }
                                     }
                                 },
                             );
@@ -1593,24 +1634,25 @@ impl StudioUiState {
         audio_engine: &AudioEngine,
         signals: &mut UiSignals,
     ) {
-        // Contextual mini-toolbar (no redundant "MEZCLADOR DE AUDIO" header!)
+        // Contextual mini-toolbar: specs + Horizontal/Vertical OBS 31 toggle + +App WASAPI
         ui.horizontal(|ui| {
             ui.label(theme::mono("48 kHz", 10.5, theme::TEXT_SECONDARY));
             ui.label(
-                RichText::new("· LIVE = Directo · 1–4 = Pistas MP4")
+                RichText::new("· LIVE = Directo · 1–4 = MP4")
                     .size(10.5)
                     .color(theme::TEXT_MUTED),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if icon_label_button(
                     ui,
                     IconKind::Plus,
                     "App WASAPI",
-                    theme::ACCENT_TEXT,
-                    theme::ACCENT_TEXT,
-                    theme::ACCENT_SOFT,
-                    theme::ACCENT_SOFT_HOVER,
-                    Stroke::new(1.0, theme::ACCENT),
+                    theme::ACCENT,
+                    theme::TEXT_PRIMARY,
+                    theme::BG_ELEVATED,
+                    theme::BG_HOVER,
+                    Stroke::new(1.0, theme::BORDER_STRONG),
                     vec2(0.0, 22.0),
                 )
                 .on_hover_text("Capturar audio WASAPI solo de un juego, Discord o Spotify")
@@ -1620,268 +1662,567 @@ impl StudioUiState {
                     self.audio_app_search.clear();
                     self.show_add_audio_app_modal = true;
                 }
+                if icon_button(
+                    ui,
+                    if self.audio_mixer_vertical {
+                        IconKind::LayoutHorizontal
+                    } else {
+                        IconKind::LayoutVertical
+                    },
+                    vec2(22.0, 22.0),
+                    theme::TEXT_SECONDARY,
+                    theme::TEXT_PRIMARY,
+                    theme::BG_ELEVATED,
+                    theme::BG_HOVER,
+                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    if self.audio_mixer_vertical {
+                        "Vista horizontal de canales"
+                    } else {
+                        "Vista vertical de consola (OBS 31)"
+                    },
+                )
+                .clicked()
+                {
+                    self.audio_mixer_vertical = !self.audio_mixer_vertical;
+                }
             });
         });
         ui.add_space(6.0);
 
         let mut remove_idx: Option<usize> = None;
 
-        egui::ScrollArea::vertical()
-            .id_salt("audio_console_scroll")
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 5.0;
-                for (idx, ch) in config.audio_channels.iter_mut().enumerate() {
-                    let is_app = matches!(ch.kind, AudioSourceKind::Application { .. });
-                    let ch_icon = match ch.kind {
-                        AudioSourceKind::Microphone { .. } => {
-                            if ch.muted {
-                                IconKind::MicOff
-                            } else {
-                                IconKind::Mic
-                            }
-                        }
-                        AudioSourceKind::SystemAudio { .. } => {
-                            if ch.muted {
-                                IconKind::SpeakerOff
-                            } else {
-                                IconKind::Speaker
-                            }
-                        }
-                        AudioSourceKind::Application { .. } => IconKind::AppAudio,
-                    };
-
-                    let frame = egui::Frame::new()
-                        .fill(theme::BG_ELEVATED)
-                        .stroke(Stroke::new(
-                            1.0,
-                            if ch.muted {
-                                theme::LIVE_RED.linear_multiply(0.55)
-                            } else {
-                                theme::BORDER_SUBTLE
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(9, 6));
-
-                    let inner_resp = frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                            paint_icon(
-                                ui.painter(),
-                                ir,
-                                ch_icon,
-                                if ch.muted {
-                                    theme::LIVE_RED
-                                } else {
-                                    theme::TEXT_SECONDARY
-                                },
-                            );
-                            ui.label(theme::semibold(
-                                truncate(&ch.name, 26),
-                                11.5,
-                                if ch.muted {
-                                    theme::TEXT_MUTED
-                                } else {
-                                    theme::TEXT_PRIMARY
-                                },
-                            ));
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    if is_app
-                                        && icon_button(
-                                            ui,
-                                            IconKind::Close,
-                                            vec2(18.0, 18.0),
-                                            theme::TEXT_MUTED,
-                                            theme::LIVE_RED,
-                                            Color32::TRANSPARENT,
-                                            theme::LIVE_BG,
-                                            Stroke::NONE,
-                                            "Quitar aplicación",
-                                        )
-                                        .clicked()
-                                    {
-                                        remove_idx = Some(idx);
-                                    }
-                                    let db_text = if ch.muted {
-                                        "MUTE".to_string()
+        if self.audio_mixer_vertical {
+            let strip_h = (ui.available_height() - 4.0).max(140.0);
+            egui::ScrollArea::horizontal()
+                .id_salt("audio_console_vscroll")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (idx, ch) in config.audio_channels.iter_mut().enumerate() {
+                            let is_app = matches!(ch.kind, AudioSourceKind::Application { .. });
+                            let ch_icon = match ch.kind {
+                                AudioSourceKind::Microphone { .. } => {
+                                    if ch.muted {
+                                        IconKind::MicOff
                                     } else {
-                                        format!("{:+.1} dB", ch.gain_db)
-                                    };
-                                    ui.label(theme::mono(
-                                        db_text,
-                                        10.5,
-                                        if ch.muted {
-                                            theme::LIVE_RED
-                                        } else {
-                                            theme::TEXT_SECONDARY
-                                        },
-                                    ));
-                                    if idx == 0 {
-                                        ui.label(theme::mono(
-                                            "-48  -24  -12  -6  0 dB",
-                                            9.5,
-                                            theme::TEXT_MUTED,
-                                        ));
+                                        IconKind::Mic
                                     }
-                                },
-                            );
-                        });
+                                }
+                                AudioSourceKind::SystemAudio { .. } => {
+                                    if ch.muted {
+                                        IconKind::SpeakerOff
+                                    } else {
+                                        IconKind::Speaker
+                                    }
+                                }
+                                AudioSourceKind::Application { .. } => IconKind::AppAudio,
+                            };
 
-                        ui.add_space(2.0);
-                        let meter = audio_engine.channel_meter(&ch.id);
-                        draw_stereo_vu_bar(
-                            ui,
-                            if ch.muted { 0.0 } else { meter.peak_l },
-                            if ch.muted { 0.0 } else { meter.peak_r },
-                        );
-                        ui.add_space(2.0);
+                            let frame_resp = egui::Frame::new()
+                                .fill(theme::BG_ELEVATED)
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if ch.muted {
+                                        theme::LIVE_RED.linear_multiply(0.55)
+                                    } else {
+                                        theme::BORDER_SUBTLE
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(7, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width(114.0);
+                                    ui.set_min_height((strip_h - 14.0).max(126.0));
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 4.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let (ir, _) = ui.allocate_exact_size(
+                                                Vec2::splat(12.0),
+                                                Sense::hover(),
+                                            );
+                                            paint_icon(
+                                                ui.painter(),
+                                                ir,
+                                                ch_icon,
+                                                if ch.muted {
+                                                    theme::LIVE_RED
+                                                } else {
+                                                    theme::TEXT_SECONDARY
+                                                },
+                                            );
+                                            ui.add(
+                                                egui::Label::new(theme::semibold(
+                                                    truncate(&ch.name, 11),
+                                                    10.5,
+                                                    if ch.muted {
+                                                        theme::TEXT_MUTED
+                                                    } else {
+                                                        theme::TEXT_PRIMARY
+                                                    },
+                                                ))
+                                                .truncate(),
+                                            );
+                                            if is_app {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if icon_button(
+                                                            ui,
+                                                            IconKind::Close,
+                                                            vec2(14.0, 14.0),
+                                                            theme::TEXT_MUTED,
+                                                            theme::LIVE_RED,
+                                                            Color32::TRANSPARENT,
+                                                            theme::LIVE_BG,
+                                                            Stroke::NONE,
+                                                            "Quitar aplicación",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            remove_idx = Some(idx);
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        });
 
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.spacing_mut().button_padding = Vec2::new(3.0, 1.0);
-                            let mute_btn = egui::Button::new(theme::semibold(
-                                if ch.muted { "MUTE" } else { "ON" },
-                                9.5,
+                                        // Vertical stereo VU + vertical precision fader side-by-side
+                                        let fader_h = (strip_h - 92.0).clamp(48.0, 120.0);
+                                        let meter = audio_engine.channel_meter(&ch.id);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(10.0);
+                                            draw_stereo_vu_bar_vertical(
+                                                ui,
+                                                if ch.muted { 0.0 } else { meter.peak_l },
+                                                if ch.muted { 0.0 } else { meter.peak_r },
+                                                fader_h,
+                                            );
+                                            ui.add_space(8.0);
+                                            if draw_studio_fader(
+                                                ui,
+                                                &mut ch.gain_db,
+                                                ch.muted,
+                                                true,
+                                                vec2(20.0, fader_h),
+                                            ) {
+                                                signals.config_dirty = true;
+                                                signals.audio_channels_dirty = true;
+                                            }
+                                            ui.add_space(4.0);
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 4.0;
+                                                let db_text = if ch.muted {
+                                                    "MUTE".to_string()
+                                                } else {
+                                                    format!("{:+.1}", ch.gain_db)
+                                                };
+                                                ui.label(theme::mono(
+                                                    db_text,
+                                                    9.5,
+                                                    if ch.muted {
+                                                        theme::LIVE_RED
+                                                    } else {
+                                                        theme::TEXT_SECONDARY
+                                                    },
+                                                ));
+                                                let mute_btn = egui::Button::new(theme::semibold(
+                                                    if ch.muted { "M" } else { "ON" },
+                                                    9.0,
+                                                    if ch.muted {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        theme::TEXT_SECONDARY
+                                                    },
+                                                ))
+                                                .fill(if ch.muted {
+                                                    theme::LIVE_RED
+                                                } else {
+                                                    theme::BG_CARD
+                                                })
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    if ch.muted {
+                                                        theme::LIVE_RED
+                                                    } else {
+                                                        theme::BORDER_SUBTLE
+                                                    },
+                                                ))
+                                                .min_size(vec2(28.0, 18.0));
+                                                if ui
+                                                    .add(mute_btn)
+                                                    .on_hover_text("Silenciar / Activar")
+                                                    .clicked()
+                                                {
+                                                    ch.muted = !ch.muted;
+                                                    signals.config_dirty = true;
+                                                    signals.audio_channels_dirty = true;
+                                                }
+                                            });
+                                        });
+
+                                        // Bottom compact LIVE + tracks row
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            let live_btn = egui::Button::new(theme::semibold(
+                                                "LIVE",
+                                                8.0,
+                                                if ch.stream_enabled {
+                                                    theme::OK_GREEN
+                                                } else {
+                                                    theme::TEXT_MUTED
+                                                },
+                                            ))
+                                            .fill(if ch.stream_enabled {
+                                                theme::OK_BG
+                                            } else {
+                                                theme::BG_CANVAS
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                if ch.stream_enabled {
+                                                    theme::OK_GREEN
+                                                } else {
+                                                    theme::BORDER_SUBTLE
+                                                },
+                                            ))
+                                            .min_size(vec2(28.0, 17.0));
+                                            if ui.add(live_btn).clicked() {
+                                                ch.stream_enabled = !ch.stream_enabled;
+                                                signals.config_dirty = true;
+                                                signals.audio_channels_dirty = true;
+                                            }
+                                            for trk in 0..4u8 {
+                                                let on = ch.has_track(trk);
+                                                let pill = egui::Button::new(theme::mono(
+                                                    format!("{}", trk + 1),
+                                                    8.5,
+                                                    if on {
+                                                        theme::TEXT_PRIMARY
+                                                    } else {
+                                                        theme::TEXT_MUTED
+                                                    },
+                                                ))
+                                                .fill(if on {
+                                                    theme::BG_SEGMENT_ACTIVE
+                                                } else {
+                                                    theme::BG_CANVAS
+                                                })
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    if on {
+                                                        theme::BORDER_STRONG
+                                                    } else {
+                                                        theme::BORDER_SUBTLE
+                                                    },
+                                                ))
+                                                .min_size(vec2(17.0, 17.0));
+                                                let p_resp = ui.add(pill);
+                                                if on {
+                                                    let pr = p_resp.rect;
+                                                    ui.painter().rect_filled(
+                                                        Rect::from_min_max(
+                                                            pos2(pr.left() + 3.0, pr.bottom() - 2.0),
+                                                            pos2(pr.right() - 3.0, pr.bottom()),
+                                                        ),
+                                                        CornerRadius::same(1),
+                                                        theme::ACCENT,
+                                                    );
+                                                }
+                                                if p_resp.clicked() {
+                                                    ch.toggle_track(trk);
+                                                    signals.config_dirty = true;
+                                                    signals.audio_channels_dirty = true;
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+
+                            if ch.muted {
+                                let r = frame_resp.response.rect;
+                                ui.painter().rect_filled(
+                                    Rect::from_min_max(
+                                        r.left_top() + vec2(4.0, 0.0),
+                                        pos2(r.right() - 4.0, r.top() + 2.5),
+                                    ),
+                                    CornerRadius::same(1),
+                                    theme::LIVE_RED,
+                                );
+                            }
+                        }
+                    });
+                });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("audio_console_scroll")
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    for (idx, ch) in config.audio_channels.iter_mut().enumerate() {
+                        let is_app = matches!(ch.kind, AudioSourceKind::Application { .. });
+                        let ch_icon = match ch.kind {
+                            AudioSourceKind::Microphone { .. } => {
                                 if ch.muted {
-                                    Color32::WHITE
+                                    IconKind::MicOff
                                 } else {
-                                    theme::TEXT_SECONDARY
-                                },
-                            ))
-                            .fill(if ch.muted {
-                                theme::LIVE_RED
-                            } else {
-                                theme::BG_CARD
-                            })
+                                    IconKind::Mic
+                                }
+                            }
+                            AudioSourceKind::SystemAudio { .. } => {
+                                if ch.muted {
+                                    IconKind::SpeakerOff
+                                } else {
+                                    IconKind::Speaker
+                                }
+                            }
+                            AudioSourceKind::Application { .. } => IconKind::AppAudio,
+                        };
+
+                        let frame = egui::Frame::new()
+                            .fill(theme::BG_ELEVATED)
                             .stroke(Stroke::new(
                                 1.0,
                                 if ch.muted {
-                                    theme::LIVE_RED
+                                    theme::LIVE_RED.linear_multiply(0.55)
                                 } else {
                                     theme::BORDER_SUBTLE
                                 },
                             ))
-                            .min_size(Vec2::new(40.0, 20.0));
-                            if ui.add(mute_btn).clicked() {
-                                ch.muted = !ch.muted;
-                                signals.config_dirty = true;
-                                signals.audio_channels_dirty = true;
-                            }
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(9, 6));
 
-                            // Reserve exact room for LIVE (38px) + 4 track pills (4*21px) + spacing
-                            let controls_reserve = 136.0;
-                            let slider_w = (ui.available_width() - controls_reserve).max(48.0);
-                            if with_crimson_slider(ui, slider_w, |ui| {
-                                ui.add(
-                                    egui::Slider::new(&mut ch.gain_db, -48.0..=12.0)
-                                        .show_value(false)
-                                        .trailing_fill(true),
-                                )
-                            })
-                            .changed()
-                            {
-                                signals.config_dirty = true;
-                                signals.audio_channels_dirty = true;
-                            }
+                        let inner_resp = frame.show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (ir, _) =
+                                    ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                                paint_icon(
+                                    ui.painter(),
+                                    ir,
+                                    ch_icon,
+                                    if ch.muted {
+                                        theme::LIVE_RED
+                                    } else {
+                                        theme::TEXT_SECONDARY
+                                    },
+                                );
+                                ui.label(theme::semibold(
+                                    truncate(&ch.name, 26),
+                                    11.5,
+                                    if ch.muted {
+                                        theme::TEXT_MUTED
+                                    } else {
+                                        theme::TEXT_PRIMARY
+                                    },
+                                ));
 
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                    for trk in (0..4u8).rev() {
-                                        let on = ch.has_track(trk);
-                                        let pill = egui::Button::new(theme::mono(
-                                            format!("{}", trk + 1),
-                                            10.0,
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if is_app
+                                            && icon_button(
+                                                ui,
+                                                IconKind::Close,
+                                                vec2(18.0, 18.0),
+                                                theme::TEXT_MUTED,
+                                                theme::LIVE_RED,
+                                                Color32::TRANSPARENT,
+                                                theme::LIVE_BG,
+                                                Stroke::NONE,
+                                                "Quitar aplicación",
+                                            )
+                                            .clicked()
+                                        {
+                                            remove_idx = Some(idx);
+                                        }
+                                        let db_text = if ch.muted {
+                                            "MUTE".to_string()
+                                        } else {
+                                            format!("{:+.1} dB", ch.gain_db)
+                                        };
+                                        ui.label(theme::mono(
+                                            db_text,
+                                            10.5,
+                                            if ch.muted {
+                                                theme::LIVE_RED
+                                            } else {
+                                                theme::TEXT_SECONDARY
+                                            },
+                                        ));
+                                        if idx == 0 {
+                                            ui.label(theme::mono(
+                                                "-48  -24  -12  -6  0 dB",
+                                                9.5,
+                                                theme::TEXT_MUTED,
+                                            ));
+                                        }
+                                    },
+                                );
+                            });
+
+                            ui.add_space(2.0);
+                            let meter = audio_engine.channel_meter(&ch.id);
+                            draw_stereo_vu_bar(
+                                ui,
+                                if ch.muted { 0.0 } else { meter.peak_l },
+                                if ch.muted { 0.0 } else { meter.peak_r },
+                            );
+                            ui.add_space(3.0);
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.0;
+                                ui.spacing_mut().button_padding = Vec2::new(3.0, 1.0);
+                                let mute_btn = egui::Button::new(theme::semibold(
+                                    if ch.muted { "MUTE" } else { "ON" },
+                                    9.5,
+                                    if ch.muted {
+                                        Color32::WHITE
+                                    } else {
+                                        theme::TEXT_SECONDARY
+                                    },
+                                ))
+                                .fill(if ch.muted {
+                                    theme::LIVE_RED
+                                } else {
+                                    theme::BG_CARD
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if ch.muted {
+                                        theme::LIVE_RED
+                                    } else {
+                                        theme::BORDER_SUBTLE
+                                    },
+                                ))
+                                .min_size(Vec2::new(40.0, 20.0));
+                                if ui.add(mute_btn).clicked() {
+                                    ch.muted = !ch.muted;
+                                    signals.config_dirty = true;
+                                    signals.audio_channels_dirty = true;
+                                }
+
+                                // Reserve exact room for LIVE (38px) + 4 track pills (4*21px) + spacing
+                                let controls_reserve = 136.0;
+                                let fader_w = (ui.available_width() - controls_reserve).max(48.0);
+                                if draw_studio_fader(
+                                    ui,
+                                    &mut ch.gain_db,
+                                    ch.muted,
+                                    false,
+                                    vec2(fader_w, 18.0),
+                                ) {
+                                    signals.config_dirty = true;
+                                    signals.audio_channels_dirty = true;
+                                }
+
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        for trk in (0..4u8).rev() {
+                                            let on = ch.has_track(trk);
+                                            let pill = egui::Button::new(theme::mono(
+                                                format!("{}", trk + 1),
+                                                10.0,
+                                                if on {
+                                                    theme::TEXT_PRIMARY
+                                                } else {
+                                                    theme::TEXT_MUTED
+                                                },
+                                            ))
+                                            .fill(if on {
+                                                theme::BG_SEGMENT_ACTIVE
+                                            } else {
+                                                theme::BG_CANVAS
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                if on {
+                                                    theme::BORDER_STRONG
+                                                } else {
+                                                    theme::BORDER_SUBTLE
+                                                },
+                                            ))
+                                            .min_size(Vec2::new(19.0, 19.0));
+                                            let p_resp = ui.add(pill);
                                             if on {
-                                                theme::TEXT_PRIMARY
+                                                let pr = p_resp.rect;
+                                                ui.painter().rect_filled(
+                                                    Rect::from_min_max(
+                                                        pos2(pr.left() + 4.0, pr.bottom() - 2.0),
+                                                        pos2(pr.right() - 4.0, pr.bottom()),
+                                                    ),
+                                                    CornerRadius::same(1),
+                                                    theme::ACCENT,
+                                                );
+                                            }
+                                            if p_resp
+                                                .on_hover_text(format!(
+                                                    "Incluir en pista MP4 {}",
+                                                    trk + 1
+                                                ))
+                                                .clicked()
+                                            {
+                                                ch.toggle_track(trk);
+                                                signals.config_dirty = true;
+                                                signals.audio_channels_dirty = true;
+                                            }
+                                        }
+
+                                        let live_btn = egui::Button::new(theme::semibold(
+                                            "LIVE",
+                                            9.0,
+                                            if ch.stream_enabled {
+                                                theme::OK_GREEN
                                             } else {
                                                 theme::TEXT_MUTED
                                             },
                                         ))
-                                        .fill(if on {
-                                            theme::ACCENT_SOFT
+                                        .fill(if ch.stream_enabled {
+                                            theme::OK_BG
                                         } else {
                                             theme::BG_CANVAS
                                         })
                                         .stroke(Stroke::new(
                                             1.0,
-                                            if on {
-                                                theme::ACCENT
+                                            if ch.stream_enabled {
+                                                theme::OK_GREEN
                                             } else {
                                                 theme::BORDER_SUBTLE
                                             },
                                         ))
-                                        .min_size(Vec2::new(19.0, 19.0));
+                                        .min_size(Vec2::new(36.0, 19.0));
                                         if ui
-                                            .add(pill)
-                                            .on_hover_text(format!(
-                                                "Incluir en pista MP4 {}",
-                                                trk + 1
-                                            ))
+                                            .add(live_btn)
+                                            .on_hover_text(
+                                                "Enviar este canal al directo RTMP (desactívalo para música DMCA)",
+                                            )
                                             .clicked()
                                         {
-                                            ch.toggle_track(trk);
+                                            ch.stream_enabled = !ch.stream_enabled;
                                             signals.config_dirty = true;
                                             signals.audio_channels_dirty = true;
                                         }
-                                    }
-
-                                    let live_btn = egui::Button::new(theme::semibold(
-                                        "LIVE",
-                                        9.0,
-                                        if ch.stream_enabled {
-                                            theme::OK_GREEN
-                                        } else {
-                                            theme::TEXT_MUTED
-                                        },
-                                    ))
-                                    .fill(if ch.stream_enabled {
-                                        theme::OK_BG
-                                    } else {
-                                        theme::BG_CANVAS
-                                    })
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        if ch.stream_enabled {
-                                            theme::OK_GREEN
-                                        } else {
-                                            theme::BORDER_SUBTLE
-                                        },
-                                    ))
-                                    .min_size(Vec2::new(36.0, 19.0));
-                                    if ui
-                                        .add(live_btn)
-                                        .on_hover_text(
-                                            "Enviar este canal al directo RTMP (desactívalo para música DMCA)",
-                                        )
-                                        .clicked()
-                                    {
-                                        ch.stream_enabled = !ch.stream_enabled;
-                                        signals.config_dirty = true;
-                                        signals.audio_channels_dirty = true;
-                                    }
-                                },
-                            );
+                                    },
+                                );
+                            });
                         });
-                    });
 
-                    if ch.muted {
-                        let r = inner_resp.response.rect;
-                        let rail = Rect::from_min_max(
-                            r.left_top() + vec2(0.0, 4.0),
-                            pos2(r.left() + 3.0, r.bottom() - 4.0),
-                        );
-                        ui.painter()
-                            .rect_filled(rail, CornerRadius::same(2), theme::LIVE_RED);
+                        if ch.muted {
+                            let r = inner_resp.response.rect;
+                            let rail = Rect::from_min_max(
+                                r.left_top() + vec2(0.0, 4.0),
+                                pos2(r.left() + 3.0, r.bottom() - 4.0),
+                            );
+                            ui.painter()
+                                .rect_filled(rail, CornerRadius::same(2), theme::LIVE_RED);
+                        }
                     }
-                }
-            });
+                });
+        }
 
         if let Some(idx) = remove_idx {
             config.audio_channels.remove(idx);
@@ -2181,10 +2522,11 @@ impl StudioUiState {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
-            let (stream_icon, stream_title, stream_sub, stream_fill, stream_stroke, stream_fg) =
+            let (stream_icon, stream_icon_col, stream_title, stream_sub, stream_fill, stream_stroke, stream_fg) =
                 if is_live {
                     (
                         IconKind::StopSquare,
+                        Color32::WHITE,
                         "Detener Directo".to_string(),
                         format!(
                             "{} · {}/{}",
@@ -2199,15 +2541,17 @@ impl StudioUiState {
                 } else if active_dests == 0 {
                     (
                         IconKind::Broadcast,
+                        theme::ACCENT,
                         "Directo".to_string(),
                         "Sin destinos".to_string(),
-                        theme::ACCENT_SOFT,
-                        Stroke::new(1.0, theme::ACCENT),
-                        theme::ACCENT_TEXT,
+                        theme::BG_ELEVATED,
+                        Stroke::new(1.0, theme::BORDER_STRONG),
+                        theme::TEXT_PRIMARY,
                     )
                 } else {
                     (
                         IconKind::Broadcast,
+                        Color32::WHITE,
                         "Iniciar Directo".to_string(),
                         format!("{active_dests} destino(s)"),
                         theme::ACCENT,
@@ -2215,10 +2559,11 @@ impl StudioUiState {
                         Color32::WHITE,
                     )
                 };
-            if draw_control_cta(
+            if draw_control_cta_with_icon_color(
                 ui,
                 vec2(half_w, 58.0),
                 stream_icon,
+                stream_icon_col,
                 &stream_title,
                 &stream_sub,
                 stream_fg,
@@ -2470,22 +2815,34 @@ impl StudioUiState {
                     ] {
                         let on = self.inspector_tab == tab;
                         let btn = egui::Button::new(if on {
-                            theme::semibold(label, 11.0, Color32::WHITE)
+                            theme::semibold(label, 11.0, theme::TEXT_PRIMARY)
                         } else {
                             RichText::new(label).size(11.0).color(theme::TEXT_SECONDARY)
                         })
                         .fill(if on {
-                            theme::ACCENT_SOFT
+                            theme::BG_SEGMENT_ACTIVE
                         } else {
                             Color32::TRANSPARENT
                         })
                         .stroke(if on {
-                            Stroke::new(1.0, theme::ACCENT)
+                            Stroke::new(1.0, theme::BORDER_STRONG)
                         } else {
                             Stroke::NONE
                         })
                         .min_size(Vec2::new(tab_w, 24.0));
-                        if ui.add(btn).clicked() {
+                        let resp = ui.add(btn);
+                        if on {
+                            let r = resp.rect;
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    pos2(r.left() + 8.0, r.bottom() - 2.0),
+                                    pos2(r.right() - 8.0, r.bottom()),
+                                ),
+                                CornerRadius::same(1),
+                                theme::ACCENT,
+                            );
+                        }
+                        if resp.clicked() {
                             self.inspector_tab = tab;
                         }
                     }
@@ -2616,8 +2973,8 @@ impl StudioUiState {
                                                 .add_sized(
                                                     [half_w, 26.0],
                                                     egui::Button::new(copy_label)
-                                                        .fill(theme::ACCENT_SOFT)
-                                                        .stroke(Stroke::new(1.0, theme::ACCENT)),
+                                                        .fill(theme::BG_CARD)
+                                                        .stroke(Stroke::new(1.0, theme::BORDER_STRONG)),
                                                 )
                                                 .clicked()
                                             {
@@ -4213,20 +4570,6 @@ fn show_studio_modal(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_control_cta(
-    ui: &mut egui::Ui,
-    size: Vec2,
-    icon: IconKind,
-    title: &str,
-    subtitle: &str,
-    fg: Color32,
-    fill: Color32,
-    stroke: Stroke,
-) -> egui::Response {
-    draw_control_cta_with_icon_color(ui, size, icon, fg, title, subtitle, fg, fill, stroke)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn draw_control_cta_with_icon_color(
     ui: &mut egui::Ui,
     size: Vec2,
@@ -4321,6 +4664,159 @@ fn with_crimson_slider(
         add(ui)
     })
     .inner
+}
+
+/// Precision broadcast audio fader mapping `-48.0..=12.0` dB with a crisp `0 dB` Unity tick mark.
+fn draw_studio_fader(
+    ui: &mut egui::Ui,
+    gain_db: &mut f32,
+    muted: bool,
+    vertical: bool,
+    size: Vec2,
+) -> bool {
+    let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let min_db = -48.0f32;
+    let max_db = 12.0f32;
+    let pad = 7.0f32;
+
+    if (resp.clicked() || resp.dragged())
+        && let Some(pointer) = resp.interact_pointer_pos()
+    {
+        let norm = if vertical {
+            let span = (rect.height() - pad * 2.0).max(1.0);
+            ((rect.bottom() - pad - pointer.y) / span).clamp(0.0, 1.0)
+        } else {
+            let span = (rect.width() - pad * 2.0).max(1.0);
+            ((pointer.x - (rect.left() + pad)) / span).clamp(0.0, 1.0)
+        };
+        let next_db = (min_db + norm * (max_db - min_db)).clamp(min_db, max_db);
+        if (next_db - *gain_db).abs() > 0.01 {
+            *gain_db = next_db;
+            resp.mark_changed();
+        }
+    }
+
+    let painter = ui.painter();
+    let norm = ((*gain_db - min_db) / (max_db - min_db)).clamp(0.0, 1.0);
+    let unity_norm = (0.0 - min_db) / (max_db - min_db);
+    let active_col = if muted { theme::TEXT_MUTED } else { theme::ACCENT };
+    let hovered = resp.hovered() || resp.dragged();
+
+    if vertical {
+        let cx = rect.center().x;
+        let top_y = rect.top() + pad;
+        let bot_y = rect.bottom() - pad;
+        let track = Rect::from_min_max(pos2(cx - 2.0, top_y), pos2(cx + 2.0, bot_y));
+        painter.rect(
+            track,
+            CornerRadius::same(2),
+            theme::BG_CANVAS,
+            Stroke::new(1.0, theme::BORDER_SUBTLE),
+            StrokeKind::Inside,
+        );
+        let unity_y = bot_y - unity_norm * (bot_y - top_y);
+        painter.line_segment(
+            [pos2(cx - 7.0, unity_y), pos2(cx - 3.5, unity_y)],
+            Stroke::new(1.0, theme::TEXT_MUTED),
+        );
+        painter.line_segment(
+            [pos2(cx + 3.5, unity_y), pos2(cx + 7.0, unity_y)],
+            Stroke::new(1.0, theme::TEXT_MUTED),
+        );
+        let thumb_y = bot_y - norm * (bot_y - top_y);
+        let fill_rect = Rect::from_min_max(pos2(cx - 2.0, thumb_y), pos2(cx + 2.0, bot_y));
+        painter.rect_filled(fill_rect, CornerRadius::same(2), active_col);
+        let thumb = Rect::from_center_size(pos2(cx, thumb_y), vec2(14.0, 10.0));
+        painter.rect(
+            thumb,
+            CornerRadius::same(3),
+            if hovered { Color32::WHITE } else { theme::TEXT_PRIMARY },
+            Stroke::new(1.2, if hovered { theme::ACCENT } else { theme::BORDER_STRONG }),
+            StrokeKind::Inside,
+        );
+    } else {
+        let cy = rect.center().y;
+        let left_x = rect.left() + pad;
+        let right_x = rect.right() - pad;
+        let track = Rect::from_min_max(pos2(left_x, cy - 2.0), pos2(right_x, cy + 2.0));
+        painter.rect(
+            track,
+            CornerRadius::same(2),
+            theme::BG_CANVAS,
+            Stroke::new(1.0, theme::BORDER_SUBTLE),
+            StrokeKind::Inside,
+        );
+        let unity_x = left_x + unity_norm * (right_x - left_x);
+        painter.line_segment(
+            [pos2(unity_x, cy - 6.5), pos2(unity_x, cy - 3.5)],
+            Stroke::new(1.0, theme::TEXT_MUTED),
+        );
+        painter.line_segment(
+            [pos2(unity_x, cy + 3.5), pos2(unity_x, cy + 6.5)],
+            Stroke::new(1.0, theme::TEXT_MUTED),
+        );
+        let thumb_x = left_x + norm * (right_x - left_x);
+        let fill_rect = Rect::from_min_max(pos2(left_x, cy - 2.0), pos2(thumb_x, cy + 2.0));
+        painter.rect_filled(fill_rect, CornerRadius::same(2), active_col);
+        let thumb = Rect::from_center_size(pos2(thumb_x, cy), vec2(10.0, 14.0));
+        painter.rect(
+            thumb,
+            CornerRadius::same(3),
+            if hovered { Color32::WHITE } else { theme::TEXT_PRIMARY },
+            Stroke::new(1.2, if hovered { theme::ACCENT } else { theme::BORDER_STRONG }),
+            StrokeKind::Inside,
+        );
+    }
+
+    resp.changed()
+}
+
+/// Vertical 18-segment dual-channel stereo VU meter (OBS 31 console style).
+fn draw_stereo_vu_bar_vertical(ui: &mut egui::Ui, peak_l: f32, peak_r: f32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(12.0, height), Sense::hover());
+    let painter = ui.painter();
+    let segments = 18usize;
+    let gap_x = 2.0;
+    let gap_y = 2.0;
+    let bar_w = ((rect.width() - gap_x) * 0.5).max(3.0);
+    let seg_h = ((rect.height() - gap_y * (segments as f32 - 1.0)) / segments as f32).max(1.5);
+
+    let to_norm = |peak: f32| -> f32 {
+        let level = peak.clamp(0.0, 1.0);
+        if level <= 0.001 {
+            0.0
+        } else {
+            let db = 20.0 * level.log10();
+            ((db + 54.0) / 54.0).clamp(0.0, 1.0)
+        }
+    };
+    let norm_l = to_norm(peak_l);
+    let norm_r = to_norm(peak_r);
+
+    for (col_idx, norm) in [(0usize, norm_l), (1usize, norm_r)] {
+        let x = rect.left() + col_idx as f32 * (bar_w + gap_x);
+        for i in 0..segments {
+            let frac = (i + 1) as f32 / segments as f32;
+            let lit = norm >= (i as f32 + 0.35) / segments as f32;
+            let col = if lit {
+                if frac > 0.88 {
+                    theme::LIVE_RED
+                } else if frac > 0.70 {
+                    theme::WARN_AMBER
+                } else {
+                    theme::OK_GREEN
+                }
+            } else {
+                theme::BG_CARD
+            };
+            let y = rect.bottom() - (i + 1) as f32 * seg_h - i as f32 * gap_y;
+            painter.rect_filled(
+                Rect::from_min_size(pos2(x, y), vec2(bar_w, seg_h)),
+                CornerRadius::same(1),
+                col,
+            );
+        }
+    }
 }
 
 /// Broadcast-grade 24-segment dual-channel stereo VU meter (L / R).
@@ -4997,6 +5493,31 @@ mod ui_tests {
             assert!(
                 r.right() <= screen.right() + 2.0 && r.bottom() <= screen.bottom() + 2.0,
                 "Active LIVE+REC pane {pane:?} overflows {screen:?}: {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn audio_mixer_vertical_mode_renders_cleanly_within_bounds() {
+        for (w, h) in [(1440.0, 860.0), (1600.0, 900.0)] {
+            let (mut cfg, mut hist, mut ui_state, audio) = test_fixture();
+            let ctx = egui::Context::default();
+            theme::apply_studio_theme(&ctx);
+            let size = Vec2::new(w, h);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            ui_state.audio_mixer_vertical = true;
+
+            for _ in 0..3 {
+                run_frame(&ctx, size, vec![], &mut ui_state, &mut cfg, &mut hist, &audio);
+            }
+            let r = ui_state.last_pane_rects[&StudioPane::AudioMixer];
+            assert!(
+                r.width() >= 200.0 && r.height() >= 140.0,
+                "Vertical AudioMixer too small at {w}x{h}: {r:?}"
+            );
+            assert!(
+                r.right() <= screen.right() + 2.0 && r.bottom() <= screen.bottom() + 2.0,
+                "Vertical AudioMixer overflows {screen:?}: {r:?}"
             );
         }
     }
