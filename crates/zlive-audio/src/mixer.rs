@@ -18,6 +18,8 @@ use crate::aac::{
     AAC_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, AacEncoder, EncodedAudioPacket,
 };
 use crate::capture::{CaptureTarget, WasapiCaptureHandle};
+use crate::dsp::ChannelDspState;
+use crate::monitor::WasapiMonitorOutput;
 
 pub const MAX_RECORD_TRACKS: usize = 4;
 
@@ -190,6 +192,9 @@ struct LiveChannel {
     kind_signature: String,
     capture: WasapiCaptureHandle,
     meter: Arc<AtomicMeter>,
+    dsp: ChannelDspState,
+    pcm_buf: Vec<f32>,
+    post_fx_db: f32,
     smoothed_l: f32,
     smoothed_r: f32,
 }
@@ -288,11 +293,12 @@ fn mixer_thread_loop(
     let mut active_tap: Option<ActiveTap> = None;
     let mut active_replay_tap: Option<ActiveTap> = None;
     let mut active_stream_tap: Option<ActiveStreamTap> = None;
+    let mut monitor_out: Option<WasapiMonitorOutput> = None;
     let pacer = AudioPacer::new();
 
-    let mut scratch = vec![0.0f32; AAC_FRAME_SAMPLES * 2];
     let mut track_buses = vec![vec![0.0f32; AAC_FRAME_SAMPLES * 2]; MAX_RECORD_TRACKS];
     let mut stream_bus = vec![0.0f32; AAC_FRAME_SAMPLES * 2];
+    let mut cue_bus = vec![0.0f32; AAC_FRAME_SAMPLES * 2];
 
     // Exact 1024-sample AAC block duration at 48 kHz = 21.333333 ms
     let block_duration = Duration::from_nanos((AAC_FRAME_SAMPLES as u64 * 1_000_000_000) / AUDIO_SAMPLE_RATE as u64);
@@ -423,6 +429,9 @@ fn mixer_thread_loop(
                         kind_signature: sig,
                         capture,
                         meter,
+                        dsp: ChannelDspState::default(),
+                        pcm_buf: vec![0.0f32; AAC_FRAME_SAMPLES * 2],
+                        post_fx_db: -120.0,
                         smoothed_l: 0.0,
                         smoothed_r: 0.0,
                     },
@@ -430,17 +439,48 @@ fn mixer_thread_loop(
             }
         }
 
-        // 3. Mix 1024 stereo frames into recording track buses & live stream bus + update VU meters
+        // 3. Mix 1024 stereo frames: Pass 1 (Noise Gate + Compressor), Pass 2 (Sidechain Ducking + Fader + Buses + CUE)
         for bus in &mut track_buses {
             bus.fill(0.0);
         }
         stream_bus.fill(0.0);
+        cue_bus.fill(0.0);
 
+        let default_mic_id = snapshot
+            .iter()
+            .find(|c| matches!(c.kind, AudioSourceKind::Microphone { .. }))
+            .map(|c| c.id.clone());
+
+        // Pass 1: pop PCM & apply primary FX (Noise Gate + Compressor), recording post-FX dB for sidechain
         for ch in &snapshot {
             let Some(live) = live_channels.get_mut(&ch.id) else {
                 continue;
             };
-            live.capture.ring().pop_into(&mut scratch);
+            live.capture.ring().pop_into(&mut live.pcm_buf);
+            live.post_fx_db = live.dsp.process_primary(&mut live.pcm_buf, &ch.filters);
+        }
+
+        // Pass 2: apply sidechain ducking, channel gain, VU meters, and route to buses + CUE monitor
+        let mut any_cue = false;
+        for ch in &snapshot {
+            let trigger_db = if ch.filters.duck_enabled {
+                let tid = ch
+                    .filters
+                    .duck_trigger_channel_id
+                    .as_deref()
+                    .or(default_mic_id.as_deref());
+                tid.filter(|&id| id != ch.id)
+                    .and_then(|id| live_channels.get(id))
+                    .map(|l| l.post_fx_db)
+            } else {
+                None
+            };
+
+            let Some(live) = live_channels.get_mut(&ch.id) else {
+                continue;
+            };
+            live.dsp
+                .process_ducking(&mut live.pcm_buf, &ch.filters, trigger_db);
 
             let gain = if ch.muted {
                 0.0
@@ -448,7 +488,7 @@ fn mixer_thread_loop(
                 db_to_linear(ch.gain_db)
             };
 
-            let (peak_l, peak_r) = apply_gain_and_measure(&mut scratch, gain);
+            let (peak_l, peak_r) = apply_gain_and_measure(&mut live.pcm_buf, gain);
             // Fast attack, smooth studio release for responsive 60 Hz meters.
             live.smoothed_l = if peak_l > live.smoothed_l {
                 peak_l
@@ -463,11 +503,27 @@ fn mixer_thread_loop(
             live.meter.store(live.smoothed_l, live.smoothed_r);
 
             if gain > 0.0 {
-                mix_into_tracks(&scratch, ch.record_tracks, &mut track_buses);
+                mix_into_tracks(&live.pcm_buf, ch.record_tracks, &mut track_buses);
                 if ch.stream_enabled {
-                    mix_into_bus(&scratch, &mut stream_bus);
+                    mix_into_bus(&live.pcm_buf, &mut stream_bus);
+                }
+                if ch.monitor_cue {
+                    any_cue = true;
+                    mix_into_bus(&live.pcm_buf, &mut cue_bus);
                 }
             }
+        }
+
+        if any_cue {
+            soft_limit_in_place(&mut cue_bus);
+            if monitor_out.is_none() {
+                monitor_out = WasapiMonitorOutput::start();
+            }
+            if let Some(mon) = monitor_out.as_ref() {
+                mon.push_stereo_48k(&cue_bus);
+            }
+        } else if monitor_out.is_some() {
+            monitor_out = None;
         }
 
         // 4. Soft-clip master/stem buses & encode active AAC recording + replay + live stream taps

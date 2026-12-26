@@ -371,6 +371,108 @@ pub enum AudioSourceKind {
     },
 }
 
+fn default_gate_threshold_db() -> f32 {
+    -45.0
+}
+fn default_gate_release_ms() -> f32 {
+    120.0
+}
+fn default_comp_threshold_db() -> f32 {
+    -18.0
+}
+fn default_comp_ratio() -> f32 {
+    3.0
+}
+fn default_comp_makeup_db() -> f32 {
+    2.0
+}
+fn default_duck_amount_db() -> f32 {
+    -10.0
+}
+fn default_duck_threshold_db() -> f32 {
+    -34.0
+}
+fn default_duck_release_ms() -> f32 {
+    300.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioFilterConfig {
+    #[serde(default)]
+    pub gate_enabled: bool,
+    #[serde(default = "default_gate_threshold_db")]
+    pub gate_threshold_db: f32,
+    #[serde(default = "default_gate_release_ms")]
+    pub gate_release_ms: f32,
+    #[serde(default)]
+    pub comp_enabled: bool,
+    #[serde(default = "default_comp_threshold_db")]
+    pub comp_threshold_db: f32,
+    #[serde(default = "default_comp_ratio")]
+    pub comp_ratio: f32,
+    #[serde(default = "default_comp_makeup_db")]
+    pub comp_makeup_db: f32,
+    #[serde(default)]
+    pub duck_enabled: bool,
+    #[serde(default)]
+    pub duck_trigger_channel_id: Option<String>,
+    #[serde(default = "default_duck_amount_db")]
+    pub duck_amount_db: f32,
+    #[serde(default = "default_duck_threshold_db")]
+    pub duck_threshold_db: f32,
+    #[serde(default = "default_duck_release_ms")]
+    pub duck_release_ms: f32,
+}
+
+impl Default for AudioFilterConfig {
+    fn default() -> Self {
+        Self {
+            gate_enabled: false,
+            gate_threshold_db: default_gate_threshold_db(),
+            gate_release_ms: default_gate_release_ms(),
+            comp_enabled: false,
+            comp_threshold_db: default_comp_threshold_db(),
+            comp_ratio: default_comp_ratio(),
+            comp_makeup_db: default_comp_makeup_db(),
+            duck_enabled: false,
+            duck_trigger_channel_id: None,
+            duck_amount_db: default_duck_amount_db(),
+            duck_threshold_db: default_duck_threshold_db(),
+            duck_release_ms: default_duck_release_ms(),
+        }
+    }
+}
+
+impl AudioFilterConfig {
+    pub fn any_enabled(&self) -> bool {
+        self.gate_enabled || self.comp_enabled || self.duck_enabled
+    }
+
+    pub fn preset_voice_streaming() -> Self {
+        Self {
+            gate_enabled: true,
+            gate_threshold_db: -44.0,
+            gate_release_ms: 140.0,
+            comp_enabled: true,
+            comp_threshold_db: -18.0,
+            comp_ratio: 3.0,
+            comp_makeup_db: 2.5,
+            ..Self::default()
+        }
+    }
+
+    pub fn preset_duck_with_voice(trigger_channel_id: Option<String>) -> Self {
+        Self {
+            duck_enabled: true,
+            duck_trigger_channel_id: trigger_channel_id,
+            duck_amount_db: -10.0,
+            duck_threshold_db: -34.0,
+            duck_release_ms: 320.0,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioChannelConfig {
     pub id: String,
@@ -381,6 +483,10 @@ pub struct AudioChannelConfig {
     pub stream_enabled: bool,
     /// Bitmask of recording MP4 audio tracks (`bit 0` = Track 1 Master, `bit 1` = Track 2 Game, etc.).
     pub record_tracks: u8,
+    #[serde(default)]
+    pub filters: AudioFilterConfig,
+    #[serde(default)]
+    pub monitor_cue: bool,
 }
 
 impl AudioChannelConfig {
@@ -647,6 +753,8 @@ impl StudioConfig {
                 stream_enabled: true,
                 // Track 1 (Master) + Track 3 (Mic isolated)
                 record_tracks: 0b0101,
+                filters: AudioFilterConfig::default(),
+                monitor_cue: false,
             },
             AudioChannelConfig {
                 id: Uuid::new_v4().to_string(),
@@ -657,6 +765,8 @@ impl StudioConfig {
                 stream_enabled: true,
                 // Track 1 (Master) + Track 2 (Desktop/Game)
                 record_tracks: 0b0011,
+                filters: AudioFilterConfig::default(),
+                monitor_cue: false,
             },
         ];
 

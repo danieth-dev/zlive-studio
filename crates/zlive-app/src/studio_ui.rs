@@ -7,9 +7,9 @@ use uuid::Uuid;
 use zlive_audio::{AudioAppInfo, AudioDeviceInfo, AudioEngine};
 use zlive_capture::{DisplayInfo, WindowInfo, probe_image_dimensions};
 use zlive_core::{
-    AudioChannelConfig, AudioSourceKind, CanvasKind, CropRect, DestinationConfig, EngineTelemetry,
-    Layer, PlatformKind, RecordMode, Scene, SourceKind, StudioConfig, TransitionKind, UndoStack,
-    VideoCodec, ViewportMode,
+    AudioChannelConfig, AudioFilterConfig, AudioSourceKind, CanvasKind, CropRect,
+    DestinationConfig, EngineTelemetry, Layer, PlatformKind, RecordMode, Scene, SourceKind,
+    StudioConfig, TransitionKind, UndoStack, VideoCodec, ViewportMode,
 };
 use zlive_encode::{RecordingStats, ReplayBufferStats};
 use zlive_stream::{
@@ -98,6 +98,7 @@ pub struct StudioUiState {
     pub show_add_source_modal: bool,
     pub show_add_audio_app_modal: bool,
     pub audio_app_search: String,
+    pub editing_audio_fx_id: Option<String>,
     pub editing_dest_id: Option<String>,
     pub show_close_confirm: bool,
     pub status_banner: Option<String>,
@@ -127,6 +128,7 @@ impl Default for StudioUiState {
             show_add_source_modal: false,
             show_add_audio_app_modal: false,
             audio_app_search: String::new(),
+            editing_audio_fx_id: None,
             editing_dest_id: None,
             show_close_confirm: false,
             status_banner: None,
@@ -178,6 +180,7 @@ impl StudioUiState {
 
         let modal_open = self.show_add_source_modal
             || self.show_add_audio_app_modal
+            || self.editing_audio_fx_id.is_some()
             || self.editing_dest_id.is_some()
             || self.show_settings
             || self.show_close_confirm;
@@ -266,6 +269,9 @@ impl StudioUiState {
         }
         if self.show_add_audio_app_modal {
             self.draw_add_audio_app_modal(ui.ctx(), config, audio_apps, &mut signals);
+        }
+        if self.editing_audio_fx_id.is_some() {
+            self.draw_audio_fx_modal(ui.ctx(), config, history, &mut signals);
         }
         if self.editing_dest_id.is_some() {
             self.draw_destination_modal(ui.ctx(), config, history, stream_stats.active, &mut signals);
@@ -1862,6 +1868,69 @@ impl StudioUiState {
                                                     signals.config_dirty = true;
                                                     signals.audio_channels_dirty = true;
                                                 }
+                                                let fx_on = ch.filters.any_enabled();
+                                                let fx_btn = egui::Button::new(theme::semibold(
+                                                    "FX",
+                                                    8.5,
+                                                    if fx_on {
+                                                        theme::ACCENT_TEXT
+                                                    } else {
+                                                        theme::TEXT_SECONDARY
+                                                    },
+                                                ))
+                                                .fill(if fx_on {
+                                                    theme::ACCENT_SOFT
+                                                } else {
+                                                    theme::BG_CARD
+                                                })
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    if fx_on {
+                                                        theme::ACCENT
+                                                    } else {
+                                                        theme::BORDER_SUBTLE
+                                                    },
+                                                ))
+                                                .min_size(vec2(28.0, 17.0));
+                                                if ui
+                                                    .add(fx_btn)
+                                                    .on_hover_text("Filtros de audio (Puerta de ruido, Compresor, Ducking)")
+                                                    .clicked()
+                                                {
+                                                    self.editing_audio_fx_id = Some(ch.id.clone());
+                                                }
+                                                let cue_btn = egui::Button::new(theme::semibold(
+                                                    "CUE",
+                                                    8.0,
+                                                    if ch.monitor_cue {
+                                                        theme::GAME_CYAN
+                                                    } else {
+                                                        theme::TEXT_MUTED
+                                                    },
+                                                ))
+                                                .fill(theme::BG_CARD)
+                                                .stroke(Stroke::new(
+                                                    1.0,
+                                                    if ch.monitor_cue {
+                                                        theme::GAME_CYAN
+                                                    } else {
+                                                        theme::BORDER_SUBTLE
+                                                    },
+                                                ))
+                                                .min_size(vec2(28.0, 17.0));
+                                                let cue_tip = if matches!(
+                                                    ch.kind,
+                                                    AudioSourceKind::SystemAudio { .. }
+                                                ) {
+                                                    "Escuchar canal en tus audífonos (cuidado: Audio del sistema ya suena en tu PC)"
+                                                } else {
+                                                    "Escuchar este canal procesado en tus audífonos (CUE)"
+                                                };
+                                                if ui.add(cue_btn).on_hover_text(cue_tip).clicked() {
+                                                    ch.monitor_cue = !ch.monitor_cue;
+                                                    signals.config_dirty = true;
+                                                    signals.audio_channels_dirty = true;
+                                                }
                                             });
                                         });
 
@@ -2106,9 +2175,9 @@ impl StudioUiState {
                                     signals.audio_channels_dirty = true;
                                 }
 
-                                // Reserve exact room for LIVE (38px) + 4 track pills (4*21px) + spacing
-                                let controls_reserve = 136.0;
-                                let fader_w = (ui.available_width() - controls_reserve).max(48.0);
+                                // Reserve exact room for FX (28px) + CUE (32px) + LIVE (36px) + 4 track pills + spacing
+                                let controls_reserve = 204.0;
+                                let fader_w = (ui.available_width() - controls_reserve).max(44.0);
                                 if draw_studio_fader(
                                     ui,
                                     &mut ch.gain_db,
@@ -2207,6 +2276,73 @@ impl StudioUiState {
                                             ch.stream_enabled = !ch.stream_enabled;
                                             signals.config_dirty = true;
                                             signals.audio_channels_dirty = true;
+                                        }
+
+                                        let cue_btn = egui::Button::new(theme::semibold(
+                                            "CUE",
+                                            9.0,
+                                            if ch.monitor_cue {
+                                                theme::GAME_CYAN
+                                            } else {
+                                                theme::TEXT_MUTED
+                                            },
+                                        ))
+                                        .fill(theme::BG_CANVAS)
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if ch.monitor_cue {
+                                                theme::GAME_CYAN
+                                            } else {
+                                                theme::BORDER_SUBTLE
+                                            },
+                                        ))
+                                        .min_size(Vec2::new(30.0, 19.0));
+                                        let cue_tip = if matches!(
+                                            ch.kind,
+                                            AudioSourceKind::SystemAudio { .. }
+                                        ) {
+                                            "Monitoreo CUE en audífonos (aviso: Audio del sistema ya suena en tu PC)"
+                                        } else {
+                                            "Monitoreo CUE: escucha este canal procesado en tus audífonos"
+                                        };
+                                        if ui.add(cue_btn).on_hover_text(cue_tip).clicked() {
+                                            ch.monitor_cue = !ch.monitor_cue;
+                                            signals.config_dirty = true;
+                                            signals.audio_channels_dirty = true;
+                                        }
+
+                                        let fx_on = ch.filters.any_enabled();
+                                        let fx_btn = egui::Button::new(theme::semibold(
+                                            "FX",
+                                            9.0,
+                                            if fx_on {
+                                                theme::ACCENT_TEXT
+                                            } else {
+                                                theme::TEXT_SECONDARY
+                                            },
+                                        ))
+                                        .fill(if fx_on {
+                                            theme::ACCENT_SOFT
+                                        } else {
+                                            theme::BG_CANVAS
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if fx_on {
+                                                theme::ACCENT
+                                            } else {
+                                                theme::BORDER_SUBTLE
+                                            },
+                                        ))
+                                        .min_size(Vec2::new(26.0, 19.0));
+                                        if ui
+                                            .add(fx_btn)
+                                            .on_hover_text(
+                                                "Filtros de audio (Puerta de ruido, Compresor, Ducking)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.editing_audio_fx_id = Some(ch.id.clone());
                                         }
                                     },
                                 );
@@ -3567,12 +3703,256 @@ impl StudioUiState {
                 muted: false,
                 stream_enabled: true,
                 record_tracks: 0b1001,
+                filters: AudioFilterConfig::default(),
+                monitor_cue: false,
             });
             signals.config_dirty = true;
             signals.audio_channels_dirty = true;
             self.show_add_audio_app_modal = false;
         } else if should_close {
             self.show_add_audio_app_modal = false;
+        }
+    }
+
+    fn draw_audio_fx_modal(
+        &mut self,
+        ctx: &egui::Context,
+        config: &mut StudioConfig,
+        history: &mut UndoStack<StudioConfig>,
+        signals: &mut UiSignals,
+    ) {
+        let Some(ch_id) = self.editing_audio_fx_id.clone() else {
+            return;
+        };
+
+        let other_channels: Vec<(String, String)> = config
+            .audio_channels
+            .iter()
+            .filter(|c| c.id != ch_id)
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .collect();
+        let default_mic_id = config
+            .audio_channels
+            .iter()
+            .find(|c| c.id != ch_id && matches!(c.kind, AudioSourceKind::Microphone { .. }))
+            .map(|c| c.id.clone())
+            .or_else(|| other_channels.first().map(|(id, _)| id.clone()));
+
+        let Some(ch_name) = config
+            .audio_channels
+            .iter()
+            .find(|c| c.id == ch_id)
+            .map(|c| c.name.clone())
+        else {
+            self.editing_audio_fx_id = None;
+            return;
+        };
+
+        let snapshot = config.clone();
+        let mut changed = false;
+        let title = format!("Filtros de Audio · {}", truncate(&ch_name, 26));
+
+        let (should_close, _) = show_studio_modal(ctx, "modal_audio_fx", &title, 470.0, |ui| {
+            let Some(ch) = config.audio_channels.iter_mut().find(|c| c.id == ch_id) else {
+                return;
+            };
+
+            // 1-click studio presets
+            ui.horizontal(|ui| {
+                ui.label(theme::semibold("Presets:", 11.0, theme::TEXT_SECONDARY));
+                if ui
+                    .button("Voz Streaming")
+                    .on_hover_text("Activa Puerta de ruido (-44 dB) + Compresor 3:1 para voz limpia")
+                    .clicked()
+                {
+                    ch.filters = AudioFilterConfig::preset_voice_streaming();
+                    changed = true;
+                }
+                if ui
+                    .button("Bajar con mi voz")
+                    .on_hover_text("Activa Ducking (-10 dB) disparado por tu micrófono")
+                    .clicked()
+                {
+                    ch.filters = AudioFilterConfig::preset_duck_with_voice(default_mic_id.clone());
+                    changed = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Restablecer").clicked() {
+                        ch.filters = AudioFilterConfig::default();
+                        changed = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            // 1. Noise Gate
+            egui::Frame::new()
+                .fill(theme::BG_ELEVATED)
+                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut ch.filters.gate_enabled,
+                            theme::semibold("Puerta de ruido (Noise Gate)", 11.5, theme::TEXT_PRIMARY),
+                        )
+                        .changed();
+                    if ch.filters.gate_enabled {
+                        ui.add_space(3.0);
+                        changed |= with_crimson_slider(ui, 180.0, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut ch.filters.gate_threshold_db, -70.0..=-20.0)
+                                    .suffix(" dB")
+                                    .text("Umbral de apertura"),
+                            )
+                        })
+                        .changed();
+                        changed |= with_crimson_slider(ui, 180.0, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut ch.filters.gate_release_ms, 30.0..=500.0)
+                                    .suffix(" ms")
+                                    .text("Cierre suave"),
+                            )
+                        })
+                        .changed();
+                    }
+                });
+
+            ui.add_space(6.0);
+
+            // 2. Compressor
+            egui::Frame::new()
+                .fill(theme::BG_ELEVATED)
+                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut ch.filters.comp_enabled,
+                            theme::semibold("Compresor dinámico", 11.5, theme::TEXT_PRIMARY),
+                        )
+                        .changed();
+                    if ch.filters.comp_enabled {
+                        ui.add_space(3.0);
+                        changed |= with_crimson_slider(ui, 180.0, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut ch.filters.comp_threshold_db, -36.0..=-6.0)
+                                    .suffix(" dB")
+                                    .text("Umbral"),
+                            )
+                        })
+                        .changed();
+                        changed |= with_crimson_slider(ui, 180.0, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut ch.filters.comp_ratio, 1.5..=8.0)
+                                    .suffix(":1")
+                                    .text("Ratio"),
+                            )
+                        })
+                        .changed();
+                        changed |= with_crimson_slider(ui, 180.0, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut ch.filters.comp_makeup_db, 0.0..=12.0)
+                                    .suffix(" dB")
+                                    .text("Ganancia"),
+                            )
+                        })
+                        .changed();
+                    }
+                });
+
+            ui.add_space(6.0);
+
+            // 3. Sidechain Ducking
+            egui::Frame::new()
+                .fill(theme::BG_ELEVATED)
+                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut ch.filters.duck_enabled,
+                            theme::semibold(
+                                "Ducking automático (bajar volumen al hablar)",
+                                11.5,
+                                theme::TEXT_PRIMARY,
+                            ),
+                        )
+                        .changed();
+                    if ch.filters.duck_enabled {
+                        ui.add_space(4.0);
+                        let selected_trigger_name = ch
+                            .filters
+                            .duck_trigger_channel_id
+                            .as_deref()
+                            .and_then(|tid| {
+                                other_channels
+                                    .iter()
+                                    .find(|(id, _)| id == tid)
+                                    .map(|(_, n)| n.as_str())
+                            })
+                            .unwrap_or("Micrófono (automático)");
+                        ui.horizontal(|ui| {
+                            ui.label("Disparador:");
+                            egui::ComboBox::from_id_salt("duck_trigger_combo")
+                                .selected_text(selected_trigger_name)
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(
+                                            &mut ch.filters.duck_trigger_channel_id,
+                                            None,
+                                            "Micrófono (automático)",
+                                        )
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                    for (oid, oname) in &other_channels {
+                                        if ui
+                                            .selectable_value(
+                                                &mut ch.filters.duck_trigger_channel_id,
+                                                Some(oid.clone()),
+                                                oname,
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                        ui.add_space(3.0);
+                        changed |= with_crimson_slider(ui, 180.0, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut ch.filters.duck_amount_db, -24.0..=-2.0)
+                                    .suffix(" dB")
+                                    .text("Reducción"),
+                            )
+                        })
+                        .changed();
+                        changed |= with_crimson_slider(ui, 180.0, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut ch.filters.duck_release_ms, 80.0..=1000.0)
+                                    .suffix(" ms")
+                                    .text("Recuperación"),
+                            )
+                        })
+                        .changed();
+                    }
+                });
+        });
+
+        if changed {
+            history.push_snapshot(snapshot);
+            signals.config_dirty = true;
+            signals.audio_channels_dirty = true;
+        }
+        if should_close {
+            self.editing_audio_fx_id = None;
         }
     }
 
