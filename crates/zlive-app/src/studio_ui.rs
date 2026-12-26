@@ -49,7 +49,6 @@ pub enum DestTestState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InspectorTab {
-    Transform,
     Style,
     Crop,
 }
@@ -119,7 +118,7 @@ impl Default for StudioUiState {
             dock_state: default_dock_state(),
             last_pane_rects: HashMap::new(),
             last_settings_modal_rect: None,
-            inspector_tab: InspectorTab::Transform,
+            inspector_tab: InspectorTab::Style,
             settings_tab: SettingsTab::General,
             audio_mixer_vertical: false,
             show_settings: false,
@@ -1601,7 +1600,6 @@ impl StudioUiState {
         ui: &mut egui::Ui,
         config: &mut StudioConfig,
         history: &mut UndoStack<StudioConfig>,
-        layer_sizes: &HashMap<String, [f32; 2]>,
         signals: &mut UiSignals,
     ) {
         if self.selected_layer_id.is_none() {
@@ -1614,7 +1612,7 @@ impl StudioUiState {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(
-                            "Haz clic en una capa del lienzo o en\n«Fuentes» para ajustar posición,\nnitidez CAS, bordes o recorte.",
+                            "Haz clic en una capa del lienzo o en\n«Fuentes» para ajustar imagen,\nnitidez, bordes, color o recorte.",
                         )
                         .size(11.0)
                         .color(theme::TEXT_MUTED),
@@ -1624,7 +1622,7 @@ impl StudioUiState {
             return;
         }
         ui.spacing_mut().slider_width = (ui.available_width() - 108.0).max(66.0);
-        self.draw_layer_inspector(ui, config, history, layer_sizes, signals);
+        self.draw_layer_inspector(ui, config, history, signals);
     }
 
     fn draw_audio_module(
@@ -2812,7 +2810,6 @@ impl StudioUiState {
         ui: &mut egui::Ui,
         config: &mut StudioConfig,
         history: &mut UndoStack<StudioConfig>,
-        layer_sizes: &HashMap<String, [f32; 2]>,
         signals: &mut UiSignals,
     ) {
         let Some(sel_id) = self.selected_layer_id.clone() else {
@@ -2867,19 +2864,18 @@ impl StudioUiState {
         });
         ui.add_space(6.0);
 
-        // Clean 3-tab segmented switcher
+        // Clean 2-tab segmented switcher (Imagen / Recorte)
         egui::Frame::new()
             .fill(theme::BG_CANVAS)
             .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(3, 3))
             .show(ui, |ui| {
-                let tab_w = ((ui.available_width() - 6.0) / 3.0).max(48.0);
+                let tab_w = ((ui.available_width() - 3.0) / 2.0).max(60.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     for (tab, label) in [
-                        (InspectorTab::Transform, "Posición"),
-                        (InspectorTab::Style, "Imagen/CAS"),
+                        (InspectorTab::Style, "Imagen"),
                         (InspectorTab::Crop, "Recorte"),
                     ] {
                         let on = self.inspector_tab == tab;
@@ -2966,177 +2962,6 @@ impl StudioUiState {
 
                 if let Some(layer) = config.active_scene_mut().and_then(|s| s.layer_mut(&sel_id)) {
                     match self.inspector_tab {
-                        InspectorTab::Transform => {
-                            egui::Frame::new()
-                                .fill(theme::BG_ELEVATED)
-                                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 8))
-                                .show(ui, |ui| {
-                                    ui.label(theme::semibold(
-                                        "Ajuste rápido",
-                                        11.0,
-                                        theme::TEXT_SECONDARY,
-                                    ));
-                                    ui.add_space(4.0);
-                                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(70.0);
-                                    egui::Grid::new("insp_actions_grid")
-                                        .num_columns(2)
-                                        .spacing([6.0, 6.0])
-                                        .show(ui, |ui| {
-                                            if ui
-                                                .add_sized(
-                                                    [half_w, 26.0],
-                                                    egui::Button::new("Ajustar")
-                                                        .fill(theme::BG_CARD),
-                                                )
-                                                .clicked()
-                                            {
-                                                let (sw, sh) =
-                                                    crate::canvas_view::source_size_for_layer(
-                                                        layer,
-                                                        canvas,
-                                                        layer_sizes,
-                                                    );
-                                                layer
-                                                    .transform_mut(canvas)
-                                                    .fit_to_canvas(canvas, sw, sh);
-                                                tracker.discrete();
-                                            }
-                                            if ui
-                                                .add_sized(
-                                                    [half_w, 26.0],
-                                                    egui::Button::new("Rellenar")
-                                                        .fill(theme::BG_CARD),
-                                                )
-                                                .clicked()
-                                            {
-                                                let (sw, sh) =
-                                                    crate::canvas_view::source_size_for_layer(
-                                                        layer,
-                                                        canvas,
-                                                        layer_sizes,
-                                                    );
-                                                layer
-                                                    .transform_mut(canvas)
-                                                    .fill_canvas(canvas, sw, sh);
-                                                tracker.discrete();
-                                            }
-                                            ui.end_row();
-                                            if ui
-                                                .add_sized(
-                                                    [half_w, 26.0],
-                                                    egui::Button::new("Centrar")
-                                                        .fill(theme::BG_CARD),
-                                                )
-                                                .clicked()
-                                            {
-                                                layer.transform_mut(canvas).center_on(canvas);
-                                                tracker.discrete();
-                                            }
-                                            let copy_label = match canvas {
-                                                CanvasKind::Horizontal => "Copiar a 9:16",
-                                                CanvasKind::Vertical => "Copiar a 16:9",
-                                            };
-                                            if ui
-                                                .add_sized(
-                                                    [half_w, 26.0],
-                                                    egui::Button::new(copy_label)
-                                                        .fill(theme::BG_CARD)
-                                                        .stroke(Stroke::new(1.0, theme::BORDER_STRONG)),
-                                                )
-                                                .clicked()
-                                            {
-                                                let style_copy = layer.transform(canvas).style;
-                                                let other = match canvas {
-                                                    CanvasKind::Horizontal => CanvasKind::Vertical,
-                                                    CanvasKind::Vertical => CanvasKind::Horizontal,
-                                                };
-                                                let (sw, sh) =
-                                                    crate::canvas_view::source_size_for_layer(
-                                                        layer,
-                                                        other,
-                                                        layer_sizes,
-                                                    );
-                                                let ot = layer.transform_mut(other);
-                                                ot.style = style_copy;
-                                                ot.fit_to_canvas(other, sw, sh);
-                                                tracker.discrete();
-                                            }
-                                            ui.end_row();
-                                        });
-                                });
-
-                            ui.add_space(6.0);
-                            egui::Frame::new()
-                                .fill(theme::BG_ELEVATED)
-                                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 8))
-                                .show(ui, |ui| {
-                                    let t = layer.transform_mut(canvas);
-                                    ui.label(theme::semibold(
-                                        "Transformación",
-                                        11.0,
-                                        theme::TEXT_SECONDARY,
-                                    ));
-                                    ui.add_space(4.0);
-                                    egui::Grid::new("inspector_xywh")
-                                        .num_columns(2)
-                                        .spacing([10.0, 6.0])
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(theme::mono("X", 10.5, theme::TEXT_MUTED));
-                                                let r = ui.add(
-                                                    egui::DragValue::new(&mut t.x)
-                                                        .speed(1.0)
-                                                        .suffix(" px"),
-                                                );
-                                                tracker.continuous(&r, history, &snapshot_before);
-                                            });
-                                            ui.horizontal(|ui| {
-                                                ui.label(theme::mono("Y", 10.5, theme::TEXT_MUTED));
-                                                let r = ui.add(
-                                                    egui::DragValue::new(&mut t.y)
-                                                        .speed(1.0)
-                                                        .suffix(" px"),
-                                                );
-                                                tracker.continuous(&r, history, &snapshot_before);
-                                            });
-                                            ui.end_row();
-                                            ui.horizontal(|ui| {
-                                                ui.label(theme::mono("W", 10.5, theme::TEXT_MUTED));
-                                                let r = ui.add(
-                                                    egui::DragValue::new(&mut t.width)
-                                                        .range(32.0..=7680.0)
-                                                        .speed(1.0)
-                                                        .suffix(" px"),
-                                                );
-                                                tracker.continuous(&r, history, &snapshot_before);
-                                            });
-                                            ui.horizontal(|ui| {
-                                                ui.label(theme::mono("H", 10.5, theme::TEXT_MUTED));
-                                                let r = ui.add(
-                                                    egui::DragValue::new(&mut t.height)
-                                                        .range(32.0..=4320.0)
-                                                        .speed(1.0)
-                                                        .suffix(" px"),
-                                                );
-                                                tracker.continuous(&r, history, &snapshot_before);
-                                            });
-                                            ui.end_row();
-                                        });
-                                });
-
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(
-                                    "Consejo: mantén Alt y arrastra un tirador del lienzo para recortar al instante.",
-                                )
-                                .size(10.5)
-                                .color(theme::TEXT_MUTED),
-                            );
-                        }
                         InspectorTab::Style => {
                             let t = layer.transform_mut(canvas);
                             egui::Frame::new()
@@ -3151,11 +2976,14 @@ impl StudioUiState {
                                         theme::TEXT_SECONDARY,
                                     ));
                                     ui.add_space(3.0);
-                                    let sw = (ui.available_width() - 108.0).max(66.0);
+                                    let sw = (ui.available_width() - 126.0).max(66.0);
                                     let r = with_crimson_slider(ui, sw, |ui| {
                                         ui.add(
                                             egui::Slider::new(&mut t.style.sharpness, 0.0..=1.0)
-                                                .text("Nitidez CAS"),
+                                                .text("Nitidez"),
+                                        )
+                                        .on_hover_text(
+                                            "Filtro de nitidez en GPU (Contrast Adaptive Sharpening)",
                                         )
                                     });
                                     tracker.continuous(&r, history, &snapshot_before);
@@ -3198,7 +3026,7 @@ impl StudioUiState {
                                 .show(ui, |ui| {
                                     ui.label(theme::semibold("Color", 11.0, theme::TEXT_SECONDARY));
                                     ui.add_space(3.0);
-                                    let sw = (ui.available_width() - 108.0).max(66.0);
+                                    let sw = (ui.available_width() - 126.0).max(66.0);
                                     let r = with_crimson_slider(ui, sw, |ui| {
                                         ui.add(
                                             egui::Slider::new(&mut t.style.contrast, 0.5..=1.6)
@@ -3248,7 +3076,7 @@ impl StudioUiState {
                                         theme::TEXT_SECONDARY,
                                     ));
                                     ui.add_space(3.0);
-                                    let sw = (ui.available_width() - 108.0).max(66.0);
+                                    let sw = (ui.available_width() - 126.0).max(66.0);
                                     for (val, label) in [
                                         (&mut t.crop.left, "Izquierda"),
                                         (&mut t.crop.right, "Derecha"),
@@ -5009,7 +4837,6 @@ impl TabViewer for StudioTabViewer<'_> {
                     ui,
                     self.config,
                     self.history,
-                    self.layer_sizes,
                     self.signals,
                 );
             }

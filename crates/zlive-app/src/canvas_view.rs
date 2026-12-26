@@ -14,6 +14,7 @@ use crate::icons::{IconKind, paint_icon};
 use crate::theme;
 
 const STAGE_BOTTOM_BAR_H: f32 = 34.0;
+const STAGE_BOTTOM_BAR_2ROW_H: f32 = 64.0;
 
 pub(crate) fn source_size_for_layer(
     layer: &Layer,
@@ -59,6 +60,7 @@ struct ActiveDrag {
 pub struct CanvasInteractionState {
     active_drag: Option<ActiveDrag>,
     snap_guides: Option<(CanvasKind, SnapGuides)>,
+    bar_dragging: bool,
     pub last_canvas_rects: HashMap<CanvasKind, Rect>,
     pub last_hud_rect: Option<Rect>,
 }
@@ -84,11 +86,19 @@ impl CanvasInteractionState {
         self.last_hud_rect = None;
 
         let stage_rect = ui.available_rect_before_wrap();
-        let has_bottom_bar = stage_rect.height() >= 110.0 && !config.game_mode;
+        let dual_mode = config.viewport_mode == ViewportMode::Dual;
+        let single_row_threshold = if dual_mode { 760.0 } else { 660.0 };
+        let two_rows = selected_layer_id.is_some() && stage_rect.width() < single_row_threshold;
+        let bar_h = if two_rows {
+            STAGE_BOTTOM_BAR_2ROW_H
+        } else {
+            STAGE_BOTTOM_BAR_H
+        };
+        let has_bottom_bar = stage_rect.height() >= (bar_h + 76.0) && !config.game_mode;
         let stage_body = if has_bottom_bar {
             Rect::from_min_max(
                 stage_rect.min,
-                Pos2::new(stage_rect.right(), stage_rect.bottom() - STAGE_BOTTOM_BAR_H),
+                Pos2::new(stage_rect.right(), stage_rect.bottom() - bar_h),
             )
         } else {
             stage_rect
@@ -201,6 +211,7 @@ impl CanvasInteractionState {
             dirty |= self.draw_stage_bottom_bar(
                 ui,
                 br,
+                two_rows,
                 config,
                 history,
                 *active_canvas,
@@ -214,9 +225,10 @@ impl CanvasInteractionState {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_stage_bottom_bar(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         bar_rect: Rect,
+        two_rows: bool,
         config: &mut StudioConfig,
         history: &mut UndoStack<StudioConfig>,
         canvas: CanvasKind,
@@ -231,118 +243,13 @@ impl CanvasInteractionState {
             Stroke::new(1.0, theme::BORDER_SUBTLE),
         );
 
+        let dual_mode = config.viewport_mode == ViewportMode::Dual;
         let inner = bar_rect.shrink2(egui::vec2(10.0, 4.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
 
-                if let Some(sel_id) = selected_layer_id
-                    && let Some((layer_name, source_icon, dims_label, cur_sharpness)) = config
-                        .active_scene()
-                        .and_then(|s| s.layer(sel_id))
-                        .map(|l| {
-                            let t = l.transform(canvas);
-                            let icon = match l.kind {
-                                SourceKind::Display { .. } => IconKind::Monitor,
-                                SourceKind::Window { .. } => IconKind::Window,
-                                SourceKind::Image { .. } => IconKind::Image,
-                                SourceKind::SolidColor { .. } => IconKind::ColorSwatch,
-                            };
-                            (
-                                l.name.clone(),
-                                icon,
-                                format!("{}×{}", t.width.round() as i32, t.height.round() as i32),
-                                t.style.sharpness,
-                            )
-                        })
-                {
-                    let (icon_r, _) =
-                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    paint_icon(ui.painter(), icon_r, source_icon, theme::ACCENT_TEXT);
-
-                    let short_name: String = if layer_name.chars().count() > 22 {
-                        format!("{}…", layer_name.chars().take(21).collect::<String>())
-                    } else {
-                        layer_name
-                    };
-                    ui.label(theme::semibold(short_name, 11.5, theme::TEXT_PRIMARY));
-                    ui.label(theme::mono(dims_label, 10.5, theme::TEXT_MUTED));
-
-                    let (div_r, _) =
-                        ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
-                    ui.painter().line_segment(
-                        [div_r.center_top(), div_r.center_bottom()],
-                        Stroke::new(1.0, theme::BORDER_STRONG),
-                    );
-
-                    if stage_bar_btn(ui, "Ajustar", false).clicked() {
-                        history.push_snapshot(config.clone());
-                        if let Some(l) =
-                            config.active_scene_mut().and_then(|s| s.layer_mut(sel_id))
-                        {
-                            let (sw, sh) = source_size_for_layer(l, canvas, layer_sizes);
-                            l.transform_mut(canvas).fit_to_canvas(canvas, sw, sh);
-                            dirty = true;
-                        }
-                    }
-                    if stage_bar_btn(ui, "Rellenar", false).clicked() {
-                        history.push_snapshot(config.clone());
-                        if let Some(l) =
-                            config.active_scene_mut().and_then(|s| s.layer_mut(sel_id))
-                        {
-                            let (sw, sh) = source_size_for_layer(l, canvas, layer_sizes);
-                            l.transform_mut(canvas).fill_canvas(canvas, sw, sh);
-                            dirty = true;
-                        }
-                    }
-                    if stage_bar_btn(ui, "Centrar", false).clicked() {
-                        history.push_snapshot(config.clone());
-                        if let Some(l) =
-                            config.active_scene_mut().and_then(|s| s.layer_mut(sel_id))
-                        {
-                            l.transform_mut(canvas).center_on(canvas);
-                            dirty = true;
-                        }
-                    }
-                    let cas_on = cur_sharpness > 0.05;
-                    let cas_label = if cas_on {
-                        format!("CAS {:.0}%", cur_sharpness * 100.0)
-                    } else {
-                        "CAS Off".to_string()
-                    };
-                    if stage_bar_btn(ui, &cas_label, cas_on).clicked() {
-                        history.push_snapshot(config.clone());
-                        if let Some(l) =
-                            config.active_scene_mut().and_then(|s| s.layer_mut(sel_id))
-                        {
-                            l.transform_mut(canvas).style.sharpness =
-                                if cas_on { 0.0 } else { 0.35 };
-                            dirty = true;
-                        }
-                    }
-                    if stage_bar_btn(ui, "Reset Crop", false).clicked() {
-                        history.push_snapshot(config.clone());
-                        if let Some(l) =
-                            config.active_scene_mut().and_then(|s| s.layer_mut(sel_id))
-                        {
-                            l.transform_mut(canvas).crop = CropRect::default();
-                            dirty = true;
-                        }
-                    }
-
-                    if ui.available_width() > 140.0 {
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                ui.label(
-                                    RichText::new("Alt + tirador: recortar")
-                                        .size(10.5)
-                                        .color(theme::TEXT_MUTED),
-                                );
-                            },
-                        );
-                    }
-                } else {
+        let Some(sel_id) = selected_layer_id else {
+            self.bar_dragging = false;
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.horizontal_centered(|ui| {
                     ui.label(
                         RichText::new(
                             "Clic: seleccionar · Arrastrar: mover/escalar · Shift: libre · Alt+tirador: recorte · Ctrl+Z: deshacer",
@@ -350,9 +257,198 @@ impl CanvasInteractionState {
                         .size(10.5)
                         .color(theme::TEXT_MUTED),
                     );
-                }
+                });
             });
-        });
+            return false;
+        };
+
+        let Some((layer_name, source_icon)) = config
+            .active_scene()
+            .and_then(|s| s.layer(sel_id))
+            .map(|l| {
+                let icon = match l.kind {
+                    SourceKind::Display { .. } => IconKind::Monitor,
+                    SourceKind::Window { .. } => IconKind::Window,
+                    SourceKind::Image { .. } => IconKind::Image,
+                    SourceKind::SolidColor { .. } => IconKind::ColorSwatch,
+                };
+                (l.name.clone(), icon)
+            })
+        else {
+            self.bar_dragging = false;
+            return false;
+        };
+
+        let draw_divider = |ui: &mut egui::Ui| {
+            let (div_r, _) = ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
+            ui.painter().line_segment(
+                [div_r.center_top(), div_r.center_bottom()],
+                Stroke::new(1.0, theme::BORDER_STRONG),
+            );
+        };
+
+        let short_name: String = if layer_name.chars().count() > 20 {
+            format!("{}…", layer_name.chars().take(19).collect::<String>())
+        } else {
+            layer_name
+        };
+
+        let draw_actions = |ui: &mut egui::Ui,
+                            config: &mut StudioConfig,
+                            history: &mut UndoStack<StudioConfig>,
+                            dirty: &mut bool| {
+            let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+            paint_icon(ui.painter(), icon_r, source_icon, theme::ACCENT_TEXT);
+            ui.label(theme::semibold(&short_name, 11.5, theme::TEXT_PRIMARY));
+            draw_divider(ui);
+
+            if stage_bar_btn(ui, "Ajustar", false).clicked() {
+                history.push_snapshot(config.clone());
+                if let Some(l) = config.active_scene_mut().and_then(|s| s.layer_mut(sel_id)) {
+                    let (sw, sh) = source_size_for_layer(l, canvas, layer_sizes);
+                    l.transform_mut(canvas).fit_to_canvas(canvas, sw, sh);
+                    *dirty = true;
+                }
+            }
+            if stage_bar_btn(ui, "Rellenar", false).clicked() {
+                history.push_snapshot(config.clone());
+                if let Some(l) = config.active_scene_mut().and_then(|s| s.layer_mut(sel_id)) {
+                    let (sw, sh) = source_size_for_layer(l, canvas, layer_sizes);
+                    l.transform_mut(canvas).fill_canvas(canvas, sw, sh);
+                    *dirty = true;
+                }
+            }
+            if stage_bar_btn(ui, "Centrar", false).clicked() {
+                history.push_snapshot(config.clone());
+                if let Some(l) = config.active_scene_mut().and_then(|s| s.layer_mut(sel_id)) {
+                    l.transform_mut(canvas).center_on(canvas);
+                    *dirty = true;
+                }
+            }
+            if dual_mode {
+                let copy_label = match canvas {
+                    CanvasKind::Horizontal => "Copiar a 9:16",
+                    CanvasKind::Vertical => "Copiar a 16:9",
+                };
+                if stage_bar_btn(ui, copy_label, false).clicked() {
+                    history.push_snapshot(config.clone());
+                    if let Some(l) = config.active_scene_mut().and_then(|s| s.layer_mut(sel_id)) {
+                        let style_copy = l.transform(canvas).style;
+                        let other = match canvas {
+                            CanvasKind::Horizontal => CanvasKind::Vertical,
+                            CanvasKind::Vertical => CanvasKind::Horizontal,
+                        };
+                        let (sw, sh) = source_size_for_layer(l, other, layer_sizes);
+                        let ot = l.transform_mut(other);
+                        ot.style = style_copy;
+                        ot.fit_to_canvas(other, sw, sh);
+                        *dirty = true;
+                    }
+                }
+            }
+        };
+
+        let snapshot_before = config.clone();
+        let mut discrete_changed = false;
+        let mut any_changed = false;
+        let mut any_widget_dragged = false;
+        let mut dragging_active = self.bar_dragging;
+
+        let mut draw_transform_fields =
+            |ui: &mut egui::Ui,
+             config: &mut StudioConfig,
+             history: &mut UndoStack<StudioConfig>| {
+            let Some(layer) = config.active_scene_mut().and_then(|s| s.layer_mut(sel_id)) else {
+                return;
+            };
+            let t = layer.transform_mut(canvas);
+            let mut track = |resp: &egui::Response| {
+                if (resp.drag_started() || (resp.changed() && resp.dragged())) && !dragging_active {
+                    history.begin_transaction(&snapshot_before);
+                    dragging_active = true;
+                }
+                if resp.dragged() {
+                    any_widget_dragged = true;
+                }
+                if resp.changed() {
+                    any_changed = true;
+                    if !resp.dragged() && !resp.drag_stopped() {
+                        discrete_changed = true;
+                    }
+                }
+            };
+
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.label(theme::mono("X", 10.5, theme::TEXT_MUTED));
+            let r = ui.add(egui::DragValue::new(&mut t.x).speed(1.0).suffix(" px"));
+            track(&r);
+
+            ui.label(theme::mono("Y", 10.5, theme::TEXT_MUTED));
+            let r = ui.add(egui::DragValue::new(&mut t.y).speed(1.0).suffix(" px"));
+            track(&r);
+
+            ui.label(theme::mono("W", 10.5, theme::TEXT_MUTED));
+            let r = ui.add(
+                egui::DragValue::new(&mut t.width)
+                    .range(32.0..=7680.0)
+                    .speed(1.0)
+                    .suffix(" px"),
+            );
+            track(&r);
+
+            ui.label(theme::mono("H", 10.5, theme::TEXT_MUTED));
+            let r = ui.add(
+                egui::DragValue::new(&mut t.height)
+                    .range(32.0..=4320.0)
+                    .speed(1.0)
+                    .suffix(" px"),
+            );
+            track(&r);
+        };
+
+        if two_rows {
+            let row_h = (inner.height() - 4.0) * 0.5;
+            let row1 = Rect::from_min_size(inner.min, Vec2::new(inner.width(), row_h));
+            let row2 = Rect::from_min_size(
+                Pos2::new(inner.left(), inner.top() + row_h + 4.0),
+                Vec2::new(inner.width(), row_h),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(row1), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    draw_actions(ui, config, history, &mut dirty);
+                });
+            });
+            ui.scope_builder(egui::UiBuilder::new().max_rect(row2), |ui| {
+                ui.horizontal_centered(|ui| {
+                    draw_transform_fields(ui, config, history);
+                });
+            });
+        } else {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    draw_actions(ui, config, history, &mut dirty);
+                    draw_divider(ui);
+                    draw_transform_fields(ui, config, history);
+                });
+            });
+        }
+
+        self.bar_dragging = dragging_active;
+        if discrete_changed {
+            if self.bar_dragging {
+                history.commit_transaction(&snapshot_before);
+                self.bar_dragging = false;
+            }
+            history.push_snapshot(snapshot_before);
+        } else if self.bar_dragging && !any_widget_dragged {
+            history.commit_transaction(config);
+            self.bar_dragging = false;
+        }
+        if any_changed {
+            dirty = true;
+        }
 
         dirty
     }
