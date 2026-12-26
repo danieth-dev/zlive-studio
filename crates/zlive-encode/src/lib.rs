@@ -1,0 +1,101 @@
+pub mod fmp4;
+pub mod mf_fallback;
+pub mod nalu;
+pub mod nvenc;
+pub mod recorder;
+
+pub use fmp4::Fmp4Writer;
+pub use nvenc::NvencDx11Encoder;
+pub use recorder::{RecordingStats, RecordingWriter, next_recording_path};
+pub use zlive_core::VideoCodec;
+
+use anyhow::Result;
+use zlive_gpu::{GpuContext, Nv12Surface};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateControlMode {
+    Cbr { bitrate_kbps: u32 },
+    Cqp { qp: u8 },
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoEncoderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub keyframe_interval_secs: u32,
+    pub codec: VideoCodec,
+    pub rate_control: RateControlMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct EncodedVideoPacket {
+    pub codec: VideoCodec,
+    pub pts_100ns: i64,
+    pub duration_100ns: i64,
+    pub is_keyframe: bool,
+    /// Annex-B bitstream from NVENC/MFT.
+    pub annex_b: Vec<u8>,
+}
+
+/// Unified hardware video encoder preferring zero-CUDA Direct3D 11 NVENC on NVIDIA GPUs
+/// and falling back to Media Foundation H.264 MFT on other adapters.
+pub enum HardwareVideoEncoder {
+    Nvenc(Box<NvencDx11Encoder>),
+    MediaFoundation(mf_fallback::MfH264Encoder),
+}
+
+impl HardwareVideoEncoder {
+    pub fn new(gpu: &GpuContext, cfg: &VideoEncoderConfig) -> Result<Self> {
+        match NvencDx11Encoder::new(gpu, cfg) {
+            Ok(enc) => Ok(Self::Nvenc(Box::new(enc))),
+            Err(nv_err) => {
+                if cfg.codec == VideoCodec::Hevc {
+                    tracing::warn!(
+                        "NVENC HEVC unavailable ({nv_err:#}); trying H.264 Media Foundation fallback"
+                    );
+                } else {
+                    tracing::warn!(
+                        "NVENC unavailable ({nv_err:#}); trying Media Foundation H.264 fallback"
+                    );
+                }
+                let mf = mf_fallback::MfH264Encoder::new(gpu, cfg)?;
+                Ok(Self::MediaFoundation(mf))
+            }
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Nvenc(n) => n.backend_name(),
+            Self::MediaFoundation(_) => "MediaFoundation H.264",
+        }
+    }
+
+    pub fn sequence_headers_annex_b(&self) -> &[u8] {
+        match self {
+            Self::Nvenc(n) => n.sequence_headers_annex_b(),
+            Self::MediaFoundation(_) => &[],
+        }
+    }
+
+    pub fn encode_nv12_surface(
+        &mut self,
+        gpu: &GpuContext,
+        surface: &Nv12Surface,
+        pts_100ns: i64,
+        duration_100ns: i64,
+        force_idr: bool,
+    ) -> Result<Option<EncodedVideoPacket>> {
+        let res = match self {
+            Self::Nvenc(n) => n.encode_surface(surface, pts_100ns, force_idr),
+            Self::MediaFoundation(m) => m.encode_surface(gpu, surface, pts_100ns, force_idr),
+        }?;
+        Ok(res.map(|mut pkt| {
+            if duration_100ns > 0 {
+                pkt.duration_100ns = duration_100ns;
+            }
+            pkt
+        }))
+    }
+}

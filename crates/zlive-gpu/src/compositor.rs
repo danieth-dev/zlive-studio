@@ -1,0 +1,642 @@
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use bytemuck::{Pod, Zeroable};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
+    D3D11_BLEND_SRC_ALPHA, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::IDXGIResource;
+use windows::core::{Interface, PCSTR};
+use zlive_core::{
+    CanvasKind, HORIZONTAL_HEIGHT, HORIZONTAL_WIDTH, LayerTransform, VERTICAL_HEIGHT,
+    VERTICAL_WIDTH,
+};
+
+use crate::device::GpuContext;
+
+const COMPOSITOR_HLSL: &str = r#"
+cbuffer LayerConstants : register(b0)
+{
+    float4 layer_rect;      // x, y, width, height in canvas px
+    float4 canvas_and_src;  // canvas_w, canvas_h, src_w, src_h
+    float4 uv_bounds;       // u_min, v_min, u_max, v_max
+    float4 border_color;    // r, g, b, a
+    float4 solid_color;     // r, g, b, a
+    float4 style_a;         // opacity, corner_radius_px, border_width_px, shadow_strength
+    float4 style_b;         // sharpness, brightness, contrast, saturation
+    uint4  flags;           // mode: 0 = opaque_tex, 1 = alpha_tex, 2 = solid_color
+};
+
+Texture2D    src_tex     : register(t0);
+SamplerState linear_samp : register(s0);
+
+struct VSOut
+{
+    float4 pos       : SV_POSITION;
+    float2 local_px  : TEXCOORD0;
+    float2 uv        : TEXCOORD1;
+};
+
+VSOut vs_main(uint vid : SV_VertexID)
+{
+    float shadow_pad = (style_a.w > 0.001) ? 32.0 : 2.0;
+
+    float2 corner = float2((vid & 1u) != 0u ? 1.0 : 0.0, (vid & 2u) != 0u ? 1.0 : 0.0);
+    float2 rect_pos = layer_rect.xy - shadow_pad;
+    float2 rect_size = layer_rect.zw + shadow_pad * 2.0;
+    float2 canvas_px = rect_pos + corner * rect_size;
+
+    float2 ndc = float2(
+        (canvas_px.x / canvas_and_src.x) * 2.0 - 1.0,
+        1.0 - (canvas_px.y / canvas_and_src.y) * 2.0
+    );
+
+    float2 local_px = canvas_px - layer_rect.xy;
+    float2 norm = local_px / max(layer_rect.zw, float2(1.0, 1.0));
+    float2 uv = lerp(uv_bounds.xy, uv_bounds.zw, norm);
+
+    VSOut o;
+    o.pos = float4(ndc, 0.0, 1.0);
+    o.local_px = local_px;
+    o.uv = uv;
+    return o;
+}
+
+float sd_rounded_box(float2 p, float2 half_size, float radius)
+{
+    float r = min(radius, min(half_size.x, half_size.y));
+    float2 q = abs(p) - (half_size - r);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+float3 sample_cas(float2 uv, float sharpness)
+{
+    float3 c = src_tex.Sample(linear_samp, uv).rgb;
+    if (sharpness <= 0.001) {
+        return c;
+    }
+    float2 texel = 1.0 / max(canvas_and_src.zw, float2(1.0, 1.0));
+    float3 n = src_tex.Sample(linear_samp, uv + float2(0.0, -texel.y)).rgb;
+    float3 s = src_tex.Sample(linear_samp, uv + float2(0.0,  texel.y)).rgb;
+    float3 w = src_tex.Sample(linear_samp, uv + float2(-texel.x, 0.0)).rgb;
+    float3 e = src_tex.Sample(linear_samp, uv + float2( texel.x, 0.0)).rgb;
+
+    float3 min_rgb = min(c, min(min(n, s), min(w, e)));
+    float3 max_rgb = max(c, max(max(n, s), max(w, e)));
+    float3 avg = (n + s + w + e) * 0.25;
+
+    // Contrast-adaptive clamp prevents haloing on crisp game HUD edges.
+    float3 detail = c - avg;
+    float3 sharpened = c + detail * (sharpness * 1.15);
+    return clamp(sharpened, min_rgb * 0.92, max_rgb * 1.08);
+}
+
+float3 apply_color_grade(float3 rgb, float brightness, float contrast, float saturation)
+{
+    float3 c = (rgb - 0.5) * contrast + 0.5 + brightness;
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    c = lerp(float3(luma, luma, luma), c, saturation);
+    return saturate(c);
+}
+
+float4 ps_main(VSOut inp) : SV_TARGET
+{
+    float2 half_size = layer_rect.zw * 0.5;
+    float2 p = inp.local_px - half_size;
+    float radius = style_a.y;
+    float dist = sd_rounded_box(p, half_size, radius);
+
+    float opacity = saturate(style_a.x);
+    float shadow_strength = saturate(style_a.w);
+
+    // Outer drop shadow region
+    float shadow_alpha = 0.0;
+    if (shadow_strength > 0.001) {
+        float shadow_dist = sd_rounded_box(p - float2(0.0, 8.0), half_size, radius);
+        shadow_alpha = exp(-max(shadow_dist, 0.0) * 0.14) * shadow_strength * 0.55 * opacity;
+    }
+
+    float shape_mask = saturate(0.5 - dist);
+    if (shape_mask <= 0.0005 && shadow_alpha <= 0.0005) {
+        discard;
+    }
+
+    float4 base_col;
+    if (flags.x == 2u) {
+        base_col = solid_color;
+    } else {
+        float4 raw = src_tex.Sample(linear_samp, inp.uv);
+        float3 rgb = sample_cas(inp.uv, style_b.x);
+        rgb = apply_color_grade(rgb, style_b.y, style_b.z, style_b.w);
+        float alpha = (flags.x == 1u) ? raw.a : 1.0;
+        base_col = float4(rgb, alpha);
+    }
+
+    // Crisp anti-aliased inner border
+    float border_w = style_a.z;
+    if (border_w > 0.25 && shape_mask > 0.001) {
+        float inner_mask = saturate(0.5 - (dist + border_w));
+        float border_mix = saturate(1.0 - inner_mask) * border_color.a;
+        base_col.rgb = lerp(base_col.rgb, border_color.rgb, border_mix);
+        base_col.a = max(base_col.a, border_mix);
+    }
+
+    float fg_a = base_col.a * shape_mask * opacity;
+    // Composite layer over soft drop shadow cleanly.
+    float out_a = fg_a + shadow_alpha * (1.0 - fg_a);
+    float3 out_rgb = (out_a > 0.0001) ? (base_col.rgb * fg_a) / out_a : float3(0.0, 0.0, 0.0);
+    return float4(out_rgb, out_a);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LayerConstants {
+    layer_rect: [f32; 4],
+    canvas_and_src: [f32; 4],
+    uv_bounds: [f32; 4],
+    border_color: [f32; 4],
+    solid_color: [f32; 4],
+    style_a: [f32; 4],
+    style_b: [f32; 4],
+    flags: [u32; 4],
+}
+
+/// A single layer ready to be composited onto a canvas during a frame.
+pub struct DrawLayer<'a> {
+    pub transform: LayerTransform,
+    pub solid_color: [f32; 4],
+    pub texture: Option<&'a ID3D11ShaderResourceView>,
+    pub texture_size: [f32; 2],
+    /// True for PNG overlays with real transparency; false for WGC/camera opaque frames (ignores alpha=0).
+    pub use_source_alpha: bool,
+}
+
+struct CanvasTarget {
+    texture: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    srv: ID3D11ShaderResourceView,
+    width: u32,
+    height: u32,
+}
+
+impl CanvasTarget {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        };
+
+        // SAFETY: Standard D3D11 2D render target + shader resource texture allocation in VRAM.
+        unsafe {
+            let mut tex: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .with_context(|| format!("CreateTexture2D({width}x{height}) failed"))?;
+            let texture = tex.ok_or_else(|| anyhow!("CreateTexture2D returned null"))?;
+
+            let mut rtv: Option<ID3D11RenderTargetView> = None;
+            device
+                .CreateRenderTargetView(&texture, None, Some(&mut rtv))
+                .context("CreateRenderTargetView failed")?;
+            let rtv = rtv.ok_or_else(|| anyhow!("CreateRenderTargetView returned null"))?;
+
+            let mut srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            srv_desc.Anonymous.Texture2D.MipLevels = 1;
+            let mut srv: Option<ID3D11ShaderResourceView> = None;
+            device
+                .CreateShaderResourceView(&texture, Some(&srv_desc), Some(&mut srv))
+                .context("CreateShaderResourceView failed")?;
+            let srv = srv.ok_or_else(|| anyhow!("CreateShaderResourceView returned null"))?;
+
+            Ok(Self {
+                texture,
+                rtv,
+                srv,
+                width,
+                height,
+            })
+        }
+    }
+}
+
+struct ActiveFade {
+    started: Instant,
+    duration: Duration,
+}
+
+/// Dual-canvas zero-copy HLSL compositor rendering Horizontal (16:9) and Vertical (9:16)
+/// simultaneously on the shared `GpuContext` device.
+pub struct Compositor {
+    horizontal: CanvasTarget,
+    vertical: CanvasTarget,
+    horizontal_prev: CanvasTarget,
+    vertical_prev: CanvasTarget,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cbuffer: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    blend_state: ID3D11BlendState,
+    rasterizer: ID3D11RasterizerState,
+    active_fade: Option<ActiveFade>,
+}
+
+pub(crate) fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
+    let entry_c = std::ffi::CString::new(entry)?;
+    let target_c = std::ffi::CString::new(target)?;
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+
+    // SAFETY: Compiles in-memory HLSL source using Windows built-in D3DCompiler.
+    unsafe {
+        let res = D3DCompile(
+            source.as_ptr().cast::<c_void>(),
+            source.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR(entry_c.as_ptr().cast()),
+            PCSTR(target_c.as_ptr().cast()),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        );
+        if let Err(err) = res {
+            let msg = errors
+                .as_ref()
+                .map(|blob| {
+                    let slice = std::slice::from_raw_parts(
+                        blob.GetBufferPointer().cast::<u8>(),
+                        blob.GetBufferSize(),
+                    );
+                    String::from_utf8_lossy(slice).into_owned()
+                })
+                .unwrap_or_else(|| format!("{err:?}"));
+            return Err(anyhow!("HLSL compile error ({entry}/{target}): {msg}"));
+        }
+        let blob = code.ok_or_else(|| anyhow!("D3DCompile returned null bytecode"))?;
+        let slice =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        Ok(slice.to_vec())
+    }
+}
+
+impl Compositor {
+    pub fn new(gpu: &GpuContext) -> Result<Self> {
+        let device = gpu.device();
+
+        let horizontal = CanvasTarget::new(device, HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?;
+        let vertical = CanvasTarget::new(device, VERTICAL_WIDTH, VERTICAL_HEIGHT)?;
+        let horizontal_prev = CanvasTarget::new(device, HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?;
+        let vertical_prev = CanvasTarget::new(device, VERTICAL_WIDTH, VERTICAL_HEIGHT)?;
+
+        let vs_bytes = compile_hlsl(COMPOSITOR_HLSL, "vs_main", "vs_5_0")?;
+        let ps_bytes = compile_hlsl(COMPOSITOR_HLSL, "ps_main", "ps_5_0")?;
+
+        // SAFETY: Creates pipeline objects from validated HLSL bytecode on the shared D3D11 device.
+        unsafe {
+            let mut vs: Option<ID3D11VertexShader> = None;
+            device
+                .CreateVertexShader(&vs_bytes, None, Some(&mut vs))
+                .context("CreateVertexShader failed")?;
+            let vs = vs.ok_or_else(|| anyhow!("null vertex shader"))?;
+
+            let mut ps: Option<ID3D11PixelShader> = None;
+            device
+                .CreatePixelShader(&ps_bytes, None, Some(&mut ps))
+                .context("CreatePixelShader failed")?;
+            let ps = ps.ok_or_else(|| anyhow!("null pixel shader"))?;
+
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: size_of::<LayerConstants>() as u32,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            };
+            let mut cbuffer: Option<ID3D11Buffer> = None;
+            device
+                .CreateBuffer(&cb_desc, None, Some(&mut cbuffer))
+                .context("CreateBuffer(LayerConstants) failed")?;
+            let cbuffer = cbuffer.ok_or_else(|| anyhow!("null constant buffer"))?;
+
+            let samp_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let mut sampler: Option<ID3D11SamplerState> = None;
+            device
+                .CreateSamplerState(&samp_desc, Some(&mut sampler))
+                .context("CreateSamplerState failed")?;
+            let sampler = sampler.ok_or_else(|| anyhow!("null sampler"))?;
+
+            let mut blend_desc = D3D11_BLEND_DESC::default();
+            blend_desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: D3D11_BLEND_SRC_ALPHA,
+                DestBlend: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ONE,
+                DestBlendAlpha: D3D11_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut blend_state: Option<ID3D11BlendState> = None;
+            device
+                .CreateBlendState(&blend_desc, Some(&mut blend_state))
+                .context("CreateBlendState failed")?;
+            let blend_state = blend_state.ok_or_else(|| anyhow!("null blend state"))?;
+
+            let rast_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthClipEnable: false.into(),
+                ..Default::default()
+            };
+            let mut rasterizer: Option<ID3D11RasterizerState> = None;
+            device
+                .CreateRasterizerState(&rast_desc, Some(&mut rasterizer))
+                .context("CreateRasterizerState failed")?;
+            let rasterizer = rasterizer.ok_or_else(|| anyhow!("null rasterizer"))?;
+
+            Ok(Self {
+                horizontal,
+                vertical,
+                horizontal_prev,
+                vertical_prev,
+                vs,
+                ps,
+                cbuffer,
+                sampler,
+                blend_state,
+                rasterizer,
+                active_fade: None,
+            })
+        }
+    }
+
+    /// Captures the current Horizontal and Vertical frames in VRAM (GPU-to-GPU copy) and begins
+    /// a smooth cross-fade transition to the newly active scene.
+    pub fn trigger_fade_transition(&mut self, gpu: &GpuContext, duration_ms: u32) {
+        if duration_ms == 0 {
+            self.active_fade = None;
+            return;
+        }
+        // SAFETY: Copies identical-dimension BGRA render target textures strictly inside VRAM.
+        unsafe {
+            gpu.context()
+                .CopyResource(&self.horizontal_prev.texture, &self.horizontal.texture);
+            gpu.context()
+                .CopyResource(&self.vertical_prev.texture, &self.vertical.texture);
+        }
+        self.active_fade = Some(ActiveFade {
+            started: Instant::now(),
+            duration: Duration::from_millis(duration_ms as u64),
+        });
+    }
+
+    /// Renders all visible layers onto the chosen canvas (`Horizontal` or `Vertical`) directly in VRAM.
+    pub fn render_canvas(&mut self, gpu: &GpuContext, canvas: CanvasKind, layers: &[DrawLayer<'_>]) {
+        let fade_prev_alpha = self.active_fade.as_ref().map(|f| {
+            let t = (f.started.elapsed().as_secs_f32() / f.duration.as_secs_f32()).clamp(0.0, 1.0);
+            // Smoothstep easing for cinematic studio fade.
+            let eased = t * t * (3.0 - 2.0 * t);
+            1.0 - eased
+        });
+        if fade_prev_alpha.is_some_and(|a| a <= 0.001) {
+            self.active_fade = None;
+        }
+
+        let (target, prev_target) = match canvas {
+            CanvasKind::Horizontal => (&self.horizontal, &self.horizontal_prev),
+            CanvasKind::Vertical => (&self.vertical, &self.vertical_prev),
+        };
+
+        let ctx = gpu.context();
+        // SAFETY: Standard D3D11 render target binding and instanceless quad draw calls.
+        unsafe {
+            // Unbind SRVs first so D3D11 never warns about simultaneous SRV + RTV binding.
+            let empty_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            ctx.PSSetShaderResources(0, Some(&empty_srv));
+
+            let rtvs = [Some(target.rtv.clone())];
+            ctx.OMSetRenderTargets(Some(&rtvs), None);
+            ctx.ClearRenderTargetView(&target.rtv, &[0.043, 0.047, 0.067, 1.0]);
+
+            let viewport = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: target.width as f32,
+                Height: target.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            ctx.RSSetViewports(Some(&[viewport]));
+            ctx.RSSetState(&self.rasterizer);
+            ctx.OMSetBlendState(&self.blend_state, None, 0xFFFF_FFFF);
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.PSSetShader(&self.ps, None);
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+
+            let cb = [Some(self.cbuffer.clone())];
+            ctx.VSSetConstantBuffers(0, Some(&cb));
+            ctx.PSSetConstantBuffers(0, Some(&cb));
+
+            for layer in layers {
+                if !layer.transform.visible || layer.transform.style.opacity <= 0.001 {
+                    continue;
+                }
+                let mode = match layer.texture {
+                    Some(_) if layer.use_source_alpha => 1u32,
+                    Some(_) => 0u32,
+                    None => 2u32,
+                };
+                let constants = LayerConstants {
+                    layer_rect: [
+                        layer.transform.x,
+                        layer.transform.y,
+                        layer.transform.width,
+                        layer.transform.height,
+                    ],
+                    canvas_and_src: [
+                        target.width as f32,
+                        target.height as f32,
+                        layer.texture_size[0].max(1.0),
+                        layer.texture_size[1].max(1.0),
+                    ],
+                    uv_bounds: layer.transform.crop.uv_bounds(),
+                    border_color: layer.transform.style.border_color,
+                    solid_color: layer.solid_color,
+                    style_a: [
+                        layer.transform.style.opacity,
+                        layer.transform.style.corner_radius,
+                        layer.transform.style.border_width,
+                        layer.transform.style.shadow_strength,
+                    ],
+                    style_b: [
+                        layer.transform.style.sharpness,
+                        layer.transform.style.brightness,
+                        layer.transform.style.contrast,
+                        layer.transform.style.saturation,
+                    ],
+                    flags: [mode, 0, 0, 0],
+                };
+                self.upload_constants(ctx, &constants);
+                let srvs = [layer.texture.cloned()];
+                ctx.PSSetShaderResources(0, Some(&srvs));
+                ctx.Draw(4, 0);
+            }
+
+            // Cross-fade previous scene smoothly over new scene when transition is active.
+            if let Some(prev_alpha) = fade_prev_alpha
+                && prev_alpha > 0.001
+            {
+                let constants = LayerConstants {
+                    layer_rect: [0.0, 0.0, target.width as f32, target.height as f32],
+                    canvas_and_src: [
+                        target.width as f32,
+                        target.height as f32,
+                        prev_target.width as f32,
+                        prev_target.height as f32,
+                    ],
+                    uv_bounds: [0.0, 0.0, 1.0, 1.0],
+                    border_color: [0.0; 4],
+                    solid_color: [0.0; 4],
+                    style_a: [prev_alpha, 0.0, 0.0, 0.0],
+                    style_b: [0.0, 0.0, 1.0, 1.0],
+                    flags: [0, 0, 0, 0],
+                };
+                self.upload_constants(ctx, &constants);
+                let srvs = [Some(prev_target.srv.clone())];
+                ctx.PSSetShaderResources(0, Some(&srvs));
+                ctx.Draw(4, 0);
+            }
+
+            ctx.PSSetShaderResources(0, Some(&empty_srv));
+            ctx.OMSetRenderTargets(None, None);
+        }
+    }
+
+    unsafe fn upload_constants(&self, ctx: &ID3D11DeviceContext, constants: &LayerConstants) {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: Maps dynamic constant buffer with WRITE_DISCARD and copies exact POD bytes.
+        unsafe {
+            if ctx
+                .Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                .is_ok()
+            {
+                std::ptr::copy_nonoverlapping(
+                    bytemuck::bytes_of(constants).as_ptr(),
+                    mapped.pData.cast::<u8>(),
+                    size_of::<LayerConstants>(),
+                );
+                ctx.Unmap(&self.cbuffer, 0);
+            }
+        }
+    }
+
+    pub fn horizontal_srv(&self) -> &ID3D11ShaderResourceView {
+        &self.horizontal.srv
+    }
+
+    pub fn vertical_srv(&self) -> &ID3D11ShaderResourceView {
+        &self.vertical.srv
+    }
+
+    pub fn horizontal_texture(&self) -> &ID3D11Texture2D {
+        &self.horizontal.texture
+    }
+
+    pub fn vertical_texture(&self) -> &ID3D11Texture2D {
+        &self.vertical.texture
+    }
+
+    /// Exports DXGI shared handles (`ID3D11Texture2D`) for the Horizontal and Vertical VRAM targets
+    /// so a separate UI `ID3D11Device` can sample them 100% zero-copy with zero mutex contention.
+    pub fn shared_handles(&self) -> Result<(usize, usize)> {
+        // SAFETY: Queries legacy DXGI shared handle from valid D3D11_RESOURCE_MISC_SHARED textures.
+        unsafe {
+            let res_h: IDXGIResource = self
+                .horizontal
+                .texture
+                .cast()
+                .context("horizontal texture -> IDXGIResource failed")?;
+            let h_handle = res_h
+                .GetSharedHandle()
+                .context("horizontal GetSharedHandle failed")?;
+
+            let res_v: IDXGIResource = self
+                .vertical
+                .texture
+                .cast()
+                .context("vertical texture -> IDXGIResource failed")?;
+            let v_handle = res_v
+                .GetSharedHandle()
+                .context("vertical GetSharedHandle failed")?;
+
+            Ok((h_handle.0 as usize, v_handle.0 as usize))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zlive_core::LayerTransform;
+
+    #[test]
+    fn compositor_initializes_and_renders_both_canvases_in_vram() {
+        let gpu = GpuContext::new(None).expect("create GpuContext");
+        let mut comp = Compositor::new(&gpu).expect("create Compositor");
+        let layer = DrawLayer {
+            transform: LayerTransform::full_canvas(CanvasKind::Horizontal),
+            solid_color: [0.15, 0.12, 0.28, 1.0],
+            texture: None,
+            texture_size: [1920.0, 1080.0],
+            use_source_alpha: false,
+        };
+        comp.render_canvas(&gpu, CanvasKind::Horizontal, &[layer]);
+        comp.trigger_fade_transition(&gpu, 250);
+        comp.render_canvas(&gpu, CanvasKind::Vertical, &[]);
+    }
+}

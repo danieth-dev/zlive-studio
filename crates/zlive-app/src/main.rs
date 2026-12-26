@@ -1,0 +1,857 @@
+#![forbid(unsafe_code)]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod canvas_view;
+mod engine;
+mod studio_ui;
+mod theme;
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, anyhow};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use tracing::{error, info, warn};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Icon, Window, WindowAttributes, WindowId};
+use zlive_audio::{
+    AudioAppInfo, AudioDeviceInfo, AudioEngine, enumerate_audio_apps, enumerate_microphones,
+};
+use zlive_capture::{CaptureManager, enumerate_displays};
+use zlive_core::{
+    CanvasKind, DestinationConfig, HORIZONTAL_HEIGHT, HORIZONTAL_WIDTH, PlatformKind, RecordMode,
+    StudioConfig, UndoStack, VERTICAL_HEIGHT, VERTICAL_WIDTH, WindowState, load_or_default,
+    log_file_path, logs_dir, save_atomic,
+};
+use zlive_gpu::{
+    Compositor, EguiD3D11Painter, GpuContext, Nv12Converter, Nv12Surface, SingleInstanceGuard,
+    SwapChainPresenter, attach_parent_console, enumerate_adapters, query_process_ram_mb,
+};
+use zlive_stream::mock_server::MockRtmpServer;
+
+use crate::engine::{EngineCommand, VideoEngineHandle, composite_scene};
+use crate::studio_ui::StudioUiState;
+
+const WINDOW_TITLE: &str = "ZLive Studio";
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Clone)]
+struct RotatingFileWriter {
+    file: Option<Arc<Mutex<File>>>,
+    mirror_stderr: bool,
+}
+
+struct WriterGuard {
+    file: Option<Arc<Mutex<File>>>,
+    mirror_stderr: bool,
+}
+
+impl Write for WriterGuard {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(f) = &self.file
+            && let Ok(mut guard) = f.lock()
+        {
+            let _ = guard.write_all(buf);
+        }
+        if self.mirror_stderr {
+            let _ = io::stderr().write_all(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(f) = &self.file
+            && let Ok(mut guard) = f.lock()
+        {
+            let _ = guard.flush();
+        }
+        if self.mirror_stderr {
+            let _ = io::stderr().flush();
+        }
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingFileWriter {
+    type Writer = WriterGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        WriterGuard {
+            file: self.file.clone(),
+            mirror_stderr: self.mirror_stderr,
+        }
+    }
+}
+
+fn init_logging(is_selftest: bool) {
+    let dir = logs_dir();
+    let _ = fs::create_dir_all(&dir);
+    let log_path = log_file_path();
+    let prev_path = dir.join("zlive.prev.log");
+
+    if let Ok(meta) = fs::metadata(&log_path)
+        && meta.len() >= MAX_LOG_BYTES
+    {
+        let _ = fs::remove_file(&prev_path);
+        let _ = fs::rename(&log_path, &prev_path);
+    }
+
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .ok()
+        .map(|f| Arc::new(Mutex::new(f)));
+
+    let mirror_stderr = cfg!(debug_assertions) || is_selftest;
+    let writer = RotatingFileWriter {
+        file,
+        mirror_stderr,
+    };
+
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_ansi(false)
+        .with_writer(writer)
+        .init();
+}
+
+fn load_window_icon() -> Option<Icon> {
+    let bytes = include_bytes!("../../../assets/zlive-64.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let selftest_mode = if args.iter().any(|a| a == "--selftest") {
+        Some(SelftestMode::Compositor)
+    } else if args.iter().any(|a| a == "--selftest-record") {
+        Some(SelftestMode::Record)
+    } else if args.iter().any(|a| a == "--selftest-stream") {
+        Some(SelftestMode::Stream)
+    } else {
+        None
+    };
+
+    if selftest_mode.is_some() {
+        attach_parent_console();
+    }
+
+    init_logging(selftest_mode.is_some());
+
+    if let Some(mode) = selftest_mode {
+        let res = run_selftest(mode);
+        let _ = io::Write::flush(&mut io::stdout());
+        return res;
+    }
+
+    let Some(_instance_guard) =
+        SingleInstanceGuard::acquire("Local\\ZLiveStudioSingleInstance", WINDOW_TITLE)
+    else {
+        return Ok(());
+    };
+
+    info!("Starting ZLive Studio v{}", env!("CARGO_PKG_VERSION"));
+    let event_loop = EventLoop::new().context("creating winit event loop")?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = ZLiveApp::new()?;
+    event_loop
+        .run_app(&mut app)
+        .context("running ZLive application")?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelftestMode {
+    Compositor,
+    Record,
+    Stream,
+}
+
+/// Hardware & zero-copy pipeline verification suite runnable on the user's real machine.
+fn run_selftest(mode: SelftestMode) -> Result<()> {
+    println!("=== ZLive Clean-Room Selftest ===");
+    let adapters = enumerate_adapters()?;
+    println!("DXGI Adapters detected ({}):", adapters.len());
+    for a in &adapters {
+        println!(
+            "  [{}] {} | VRAM: {} MB | software={}",
+            a.index, a.name, a.dedicated_vram_mb, a.is_software
+        );
+    }
+
+    let gpu = GpuContext::new(None)?;
+    println!(
+        "Selected GPU: {} ({} MB VRAM)",
+        gpu.adapter_info().name,
+        gpu.adapter_info().dedicated_vram_mb
+    );
+
+    let mut captures = CaptureManager::new();
+    println!("Displays detected ({}):", captures.displays().len());
+    for d in captures.displays() {
+        println!("  {} -> {} ({}x{})", d.device_name, d.label, d.width, d.height);
+    }
+
+    let (dev, label) = captures.primary_display();
+    let cfg = StudioConfig::default_studio(dev, label);
+    let active_layers = cfg
+        .active_scene()
+        .map(|s| s.layers.clone())
+        .unwrap_or_default();
+
+    let mut compositor = Compositor::new(&gpu)?;
+    let _painter = EguiD3D11Painter::new(&gpu)?;
+    let nv12_conv = Nv12Converter::new(&gpu)?;
+    let nv12_h = [
+        Nv12Surface::new(gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
+        Nv12Surface::new(gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
+    ];
+    let nv12_v = [
+        Nv12Surface::new(gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
+        Nv12Surface::new(gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
+    ];
+
+    let warmup_start = Instant::now();
+    let mut live_srv_ready = false;
+    while warmup_start.elapsed() < Duration::from_millis(1200) {
+        captures.sync_and_poll(&gpu, &active_layers);
+        if active_layers
+            .iter()
+            .any(|l| captures.resolve_layer_texture(&l.kind).0.is_some())
+        {
+            live_srv_ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    println!("WGC zero-copy VRAM capture live: {live_srv_ready}");
+
+    match mode {
+        SelftestMode::Record => {
+            let audio = Arc::new(AudioEngine::start(cfg.audio_channels.clone()));
+            let mut engine_gpu = Arc::new(gpu);
+            let ui_gpu = GpuContext::new(Some(engine_gpu.adapter_info().luid))?;
+            let shared = compositor.shared_handles()?;
+            let _shared_h = ui_gpu.open_shared_bgra_srv(shared.0)?;
+            let _shared_v = ui_gpu.open_shared_bgra_srv(shared.1)?;
+
+            drop(captures);
+            let mut rec_cfg = cfg.clone();
+            rec_cfg.record_profile.output_dir =
+                std::env::temp_dir().to_string_lossy().into_owned();
+            let engine = VideoEngineHandle::spawn(
+                Arc::clone(&engine_gpu),
+                compositor,
+                nv12_conv,
+                nv12_h,
+                nv12_v,
+                Arc::clone(&audio),
+                &rec_cfg,
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            engine.send(EngineCommand::ToggleRecording {
+                config: Box::new(rec_cfg),
+            });
+            std::thread::sleep(Duration::from_millis(2600));
+            let snap_mid = engine.snapshot();
+            engine.send(EngineCommand::StopRecording);
+            std::thread::sleep(Duration::from_millis(300));
+            let rec_file = snap_mid.recording_stats.path.clone();
+            let frames_written = snap_mid.recording_stats.video_frames;
+            drop(engine);
+            let _keep = Arc::get_mut(&mut engine_gpu);
+
+            let recorded_path =
+                rec_file.ok_or_else(|| anyhow!("selftest recording path missing"))?;
+            let file_bytes = std::fs::metadata(&recorded_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let raw = std::fs::read(&recorded_path)?;
+            assert!(
+                raw.windows(4).any(|w| w == b"mfra"),
+                "MP4 must contain mfra seek box"
+            );
+            assert!(
+                raw.windows(4).any(|w| w == b"mehd"),
+                "MP4 must contain mehd header"
+            );
+            println!(
+                "Real VideoEngineHandle 2.6s live recording -> {} ({file_bytes} bytes, ~{frames_written} video frames, mfra=true, fps={:.1})",
+                recorded_path.display(),
+                snap_mid.telemetry.compositor_fps
+            );
+            assert!(
+                file_bytes > 50_000,
+                "recorded MP4 unexpectedly tiny ({file_bytes} bytes)"
+            );
+            let _ = std::fs::remove_file(&recorded_path);
+        }
+        SelftestMode::Stream => {
+            let server = MockRtmpServer::start()?;
+            let url = server.rtmp_url("live");
+            let audio = Arc::new(AudioEngine::start(cfg.audio_channels.clone()));
+            let engine_gpu = Arc::new(gpu);
+            drop(captures);
+
+            let mut stream_cfg = cfg.clone();
+            stream_cfg.record_profile.mode = RecordMode::SharedStreamEco;
+            stream_cfg.record_profile.output_dir =
+                std::env::temp_dir().to_string_lossy().into_owned();
+            stream_cfg.destinations = vec![
+                DestinationConfig {
+                    id: "selftest-h".to_string(),
+                    name: "Local 16:9".to_string(),
+                    platform: PlatformKind::Custom,
+                    canvas: CanvasKind::Horizontal,
+                    enabled: true,
+                    server_url: url.clone(),
+                    stream_key: "selftest_horizontal".to_string(),
+                    twitch_bandwidth_test: false,
+                },
+                DestinationConfig {
+                    id: "selftest-v".to_string(),
+                    name: "Local 9:16".to_string(),
+                    platform: PlatformKind::Custom,
+                    canvas: CanvasKind::Vertical,
+                    enabled: true,
+                    server_url: url,
+                    stream_key: "selftest_vertical".to_string(),
+                    twitch_bandwidth_test: false,
+                },
+            ];
+
+            let engine = VideoEngineHandle::spawn(
+                Arc::clone(&engine_gpu),
+                compositor,
+                nv12_conv,
+                nv12_h,
+                nv12_v,
+                Arc::clone(&audio),
+                &stream_cfg,
+            );
+            std::thread::sleep(Duration::from_millis(300));
+            engine.send(EngineCommand::ToggleStreaming {
+                config: Box::new(stream_cfg.clone()),
+            });
+            std::thread::sleep(Duration::from_millis(1200));
+            // Also start Shared Eco recording alongside dual 16:9 + 9:16 stream (should stay at 2 NVENC sessions!)
+            engine.send(EngineCommand::ToggleRecording {
+                config: Box::new(stream_cfg),
+            });
+            std::thread::sleep(Duration::from_millis(1000));
+
+            let snap_live = engine.snapshot();
+            assert_eq!(
+                snap_live.stream_stats.live_count, 2,
+                "expected 2 live RTMP streams (16:9 + 9:16)"
+            );
+            assert_eq!(
+                snap_live.telemetry.active_nvenc_sessions, 2,
+                "Shared Eco recording must reuse Horizontal NVENC session (expected 2 total sessions, got {})",
+                snap_live.telemetry.active_nvenc_sessions
+            );
+
+            // Force drop all RTMP sockets and confirm automatic reconnection!
+            server.drop_all_clients();
+            let recon_deadline = Instant::now() + Duration::from_secs(4);
+            let mut reconnected = false;
+            while Instant::now() < recon_deadline {
+                if server.snapshot().total_connections >= 4
+                    && engine.snapshot().stream_stats.live_count == 2
+                {
+                    reconnected = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(reconnected, "dual RTMP streams must auto-reconnect after drop");
+
+            let rec_file = engine.snapshot().recording_stats.path.clone();
+            engine.send(EngineCommand::StopStreaming);
+            std::thread::sleep(Duration::from_millis(400));
+            engine.send(EngineCommand::StopRecording);
+            std::thread::sleep(Duration::from_millis(300));
+            drop(engine);
+
+            let srv_snap = server.snapshot();
+            println!(
+                "Dual 16:9 + 9:16 Hardware Multistream + Eco Rec -> conns={}, video_pkts={}, audio_pkts={}, pings={}, kbps={} | fps={:.1}",
+                srv_snap.total_connections,
+                srv_snap.video_packets,
+                srv_snap.audio_packets,
+                srv_snap.ping_responses,
+                snap_live.stream_stats.total_kbps,
+                snap_live.telemetry.compositor_fps
+            );
+            assert!(srv_snap.video_packets >= 100, "expected >= 100 RTMP video packets");
+            assert!(srv_snap.audio_packets >= 40, "expected >= 40 RTMP audio packets");
+            assert!(srv_snap.ping_responses >= 2, "expected RTMP PingResponse replies");
+            if let Some(p) = rec_file {
+                let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                println!("Simultaneous Eco recording after stream handover: {} ({sz} bytes)", p.display());
+                assert!(sz > 20_000, "Eco recording too small ({sz} bytes)");
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        SelftestMode::Compositor => {
+            let frames = 120u32;
+            let bench_start = Instant::now();
+            for _ in 0..frames {
+                captures.sync_and_poll(&gpu, &active_layers);
+                composite_scene(&gpu, &mut compositor, &captures, &active_layers);
+            }
+            let avg_ms = bench_start.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            println!(
+                "Dual-canvas HLSL compositor ({frames} frames, 1920x1080 + 1080x1920): avg {:.3} ms/frame",
+                avg_ms
+            );
+        }
+    }
+
+    println!("Process Working Set RAM: {:.1} MB", query_process_ram_mb());
+    println!("=== Selftest PASSED ===");
+    Ok(())
+}
+
+struct GpuSurfaceState {
+    window: Arc<Window>,
+    swap_chain: SwapChainPresenter,
+    egui_state: egui_winit::State,
+    egui_ctx: egui::Context,
+    painter: EguiD3D11Painter,
+}
+
+struct ZLiveApp {
+    ui_gpu: Arc<GpuContext>,
+    shared_handles: (usize, usize),
+    engine: VideoEngineHandle,
+    audio_engine: Arc<AudioEngine>,
+    audio_apps: Vec<AudioAppInfo>,
+    microphones: Vec<AudioDeviceInfo>,
+    config: StudioConfig,
+    history: UndoStack<StudioConfig>,
+    ui_state: StudioUiState,
+    surface: Option<GpuSurfaceState>,
+    last_ui_tick: Instant,
+    config_dirty_since: Option<Instant>,
+    force_exit: bool,
+}
+
+impl ZLiveApp {
+    fn new() -> Result<Self> {
+        let displays = enumerate_displays();
+        let (dev, label) = if let Some(d) = displays.first() {
+            (d.device_name.as_str(), d.label.as_str())
+        } else {
+            (r"\\.\DISPLAY1", "Monitor 1 (1920x1080)")
+        };
+        let config = load_or_default(dev, label);
+
+        // Separate D3D11 devices on the SAME RTX 2060 adapter:
+        // - `engine_gpu` runs WGC + Compositor + NV12 + NVENC completely lock-free.
+        // - `ui_gpu` runs egui + SwapChain and reads Compositor textures via DXGI shared VRAM handles.
+        let engine_gpu = Arc::new(GpuContext::new(config.preferred_gpu_luid)?);
+        let ui_gpu = Arc::new(GpuContext::new(Some(engine_gpu.adapter_info().luid))?);
+
+        let compositor = Compositor::new(&engine_gpu)?;
+        let shared_handles = compositor.shared_handles()?;
+        let nv12_conv = Nv12Converter::new(&engine_gpu)?;
+        let nv12_h = [
+            Nv12Surface::new(engine_gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
+            Nv12Surface::new(engine_gpu.device(), HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?,
+        ];
+        let nv12_v = [
+            Nv12Surface::new(engine_gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
+            Nv12Surface::new(engine_gpu.device(), VERTICAL_WIDTH, VERTICAL_HEIGHT)?,
+        ];
+
+        let audio_engine = Arc::new(AudioEngine::start(config.audio_channels.clone()));
+        let audio_apps = enumerate_audio_apps();
+        let microphones = enumerate_microphones();
+
+        let engine = VideoEngineHandle::spawn(
+            engine_gpu,
+            compositor,
+            nv12_conv,
+            nv12_h,
+            nv12_v,
+            Arc::clone(&audio_engine),
+            &config,
+        );
+
+        Ok(Self {
+            ui_gpu,
+            shared_handles,
+            engine,
+            audio_engine,
+            audio_apps,
+            microphones,
+            config,
+            history: UndoStack::new(64),
+            ui_state: StudioUiState::default(),
+            surface: None,
+            last_ui_tick: Instant::now(),
+            config_dirty_since: None,
+            force_exit: false,
+        })
+    }
+
+    fn init_surface(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
+        let mut attrs = WindowAttributes::default()
+            .with_title(WINDOW_TITLE)
+            .with_min_inner_size(LogicalSize::new(1080.0, 680.0));
+
+        if let Some(icon) = load_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
+
+        if let Some(ws) = self.config.window_state {
+            let w = ws.width.clamp(1080, 3840) as f64;
+            let h = ws.height.clamp(680, 2160) as f64;
+            attrs = attrs.with_inner_size(LogicalSize::new(w, h));
+            if let (Some(x), Some(y)) = (ws.x, ws.y)
+                && (-3200..=7680).contains(&x)
+                && (-1800..=4320).contains(&y)
+            {
+                attrs = attrs.with_position(PhysicalPosition::new(x, y));
+            }
+            if ws.maximized {
+                attrs = attrs.with_maximized(true);
+            }
+        } else {
+            attrs = attrs.with_inner_size(LogicalSize::new(1440.0, 860.0));
+        }
+
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .context("creating main ZLive window")?,
+        );
+
+        let handle = window
+            .window_handle()
+            .context("querying raw window handle")?;
+        let hwnd_raw = match handle.as_raw() {
+            RawWindowHandle::Win32(h) => h.hwnd.get(),
+            _ => return Err(anyhow!("expected Win32 HWND")),
+        };
+
+        let size = window.inner_size();
+        let swap_chain = SwapChainPresenter::new_from_hwnd_raw(
+            &self.ui_gpu,
+            hwnd_raw,
+            size.width.max(1),
+            size.height.max(1),
+        )?;
+
+        let mut painter = EguiD3D11Painter::new(&self.ui_gpu)?;
+        let h_srv = self.ui_gpu.open_shared_bgra_srv(self.shared_handles.0)?;
+        let v_srv = self.ui_gpu.open_shared_bgra_srv(self.shared_handles.1)?;
+        painter.register_user_texture(0, h_srv);
+        painter.register_user_texture(1, v_srv);
+
+        let egui_ctx = egui::Context::default();
+        theme::apply_studio_theme(&egui_ctx);
+        let viewport_id = egui_ctx.viewport_id();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            viewport_id,
+            &*window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(8192),
+        );
+
+        self.surface = Some(GpuSurfaceState {
+            window,
+            swap_chain,
+            egui_state,
+            egui_ctx,
+            painter,
+        });
+        Ok(())
+    }
+
+    fn ui_interval(&self) -> Duration {
+        if self.config.game_mode {
+            Duration::from_millis(125)
+        } else {
+            Duration::from_millis(16)
+        }
+    }
+
+    fn render_ui_frame(&mut self) {
+        self.last_ui_tick = Instant::now();
+        let snap = self.engine.snapshot();
+        if let Some(msg) = snap.status_banner {
+            self.ui_state.status_banner = Some(msg);
+        }
+
+        let Some(surface) = self.surface.as_mut() else {
+            return;
+        };
+        let raw_input = surface.egui_state.take_egui_input(&surface.window);
+        let mut signals = studio_ui::UiSignals::default();
+
+        let mut full_output = surface.egui_ctx.run_ui(raw_input, |ui| {
+            signals = self.ui_state.render(
+                ui,
+                &mut self.config,
+                &mut self.history,
+                &snap.displays,
+                &snap.windows,
+                &snap.layer_sizes,
+                &self.audio_engine,
+                &self.audio_apps,
+                &self.microphones,
+                &snap.recording_stats,
+                &snap.stream_stats,
+                &snap.telemetry,
+            );
+        });
+
+        surface
+            .egui_state
+            .handle_platform_output(&surface.window, full_output.platform_output);
+
+        let primitives = surface
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+
+        let screen_size = surface.swap_chain.size();
+        surface
+            .swap_chain
+            .begin_frame(&self.ui_gpu, [0.035, 0.039, 0.059, 1.0]);
+        surface.painter.paint(
+            &self.ui_gpu,
+            screen_size,
+            full_output.pixels_per_point,
+            &primitives,
+            &mut full_output.textures_delta,
+        );
+        surface.swap_chain.present(!self.config.game_mode);
+
+        self.apply_ui_signals(signals);
+    }
+
+    fn apply_ui_signals(&mut self, signals: studio_ui::UiSignals) {
+        if signals.confirm_force_close {
+            self.force_exit = true;
+            self.ui_state.show_close_confirm = false;
+        }
+        if let Some(fade_ms) = signals.scene_switched_fade_ms {
+            self.engine
+                .send(EngineCommand::TriggerFade { duration_ms: fade_ms });
+        }
+        if signals.refresh_capture_sources {
+            self.engine.send(EngineCommand::RefreshCaptures);
+        }
+        if signals.refresh_audio_apps {
+            self.audio_apps = enumerate_audio_apps();
+        }
+        if signals.refresh_audio_devices {
+            self.microphones = enumerate_microphones();
+        }
+        if signals.audio_channels_dirty {
+            self.audio_engine.update_channels(&self.config.audio_channels);
+        }
+        if signals.toggle_recording {
+            self.engine.send(EngineCommand::ToggleRecording {
+                config: Box::new(self.config.clone()),
+            });
+        }
+        if signals.toggle_streaming {
+            self.engine.send(EngineCommand::ToggleStreaming {
+                config: Box::new(self.config.clone()),
+            });
+        }
+        if signals.open_recordings_folder {
+            let dir = std::path::Path::new(&self.config.record_profile.output_dir);
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        }
+        if signals.open_logs_folder {
+            let dir = logs_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+        }
+        if signals.config_dirty {
+            let layers = self
+                .config
+                .active_scene()
+                .map(|s| s.layers.clone())
+                .unwrap_or_default();
+            self.engine.send(EngineCommand::UpdateScene {
+                layers,
+                fps: self.config.stream_profile.fps,
+                game_mode: self.config.game_mode,
+            });
+            self.config_dirty_since = Some(Instant::now());
+        }
+        if let Some(since) = self.config_dirty_since
+            && since.elapsed() >= Duration::from_millis(600)
+        {
+            if let Err(err) = save_atomic(&self.config) {
+                warn!("Auto-saving studio config failed: {err:#}");
+            }
+            self.config_dirty_since = None;
+        }
+    }
+}
+
+impl ApplicationHandler for ZLiveApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.surface.is_none() {
+            if let Err(err) = self.init_surface(event_loop) {
+                error!("Fatal initializing ZLive D3D11 window: {err:#}");
+                event_loop.exit();
+            } else {
+                info!("ZLive Studio window ready");
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if let Some(surface) = self.surface.as_mut() {
+            let resp = surface.egui_state.on_window_event(&surface.window, &event);
+            if resp.repaint {
+                surface.window.request_redraw();
+            }
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                let snap = self.engine.snapshot();
+                if (snap.stream_stats.active || snap.recording_stats.active) && !self.force_exit {
+                    self.ui_state.show_close_confirm = true;
+                    if let Some(surface) = self.surface.as_ref() {
+                        surface.window.request_redraw();
+                    }
+                    return;
+                }
+                self.capture_window_state();
+                self.engine.send(EngineCommand::StopStreaming);
+                self.engine.send(EngineCommand::StopRecording);
+                if let Err(err) = save_atomic(&self.config) {
+                    warn!("Final config save failed: {err:#}");
+                }
+                event_loop.exit();
+            }
+            WindowEvent::Moved(_) => {
+                self.capture_window_state();
+            }
+            WindowEvent::Resized(size) => {
+                self.capture_window_state();
+                if size.width > 0
+                    && size.height > 0
+                    && let Some(surface) = self.surface.as_mut()
+                {
+                    let res = surface
+                        .swap_chain
+                        .resize(&self.ui_gpu, size.width, size.height);
+                    if let Err(err) = res {
+                        warn!("SwapChain resize error: {err:#}");
+                    }
+                    surface.window.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_ui_frame();
+                if self.force_exit {
+                    self.capture_window_state();
+                    self.engine.send(EngineCommand::StopStreaming);
+                    self.engine.send(EngineCommand::StopRecording);
+                    if let Err(err) = save_atomic(&self.config) {
+                        warn!("Final config save failed: {err:#}");
+                    }
+                    event_loop.exit();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.force_exit {
+            self.capture_window_state();
+            self.engine.send(EngineCommand::StopStreaming);
+            self.engine.send(EngineCommand::StopRecording);
+            if let Err(err) = save_atomic(&self.config) {
+                warn!("Final config save failed: {err:#}");
+            }
+            event_loop.exit();
+            return;
+        }
+        let now = Instant::now();
+        let ui_iv = self.ui_interval();
+        let minimized = self
+            .surface
+            .as_ref()
+            .and_then(|s| s.window.is_minimized())
+            .unwrap_or(false);
+        if !minimized
+            && now.duration_since(self.last_ui_tick) >= ui_iv
+            && let Some(surface) = self.surface.as_ref()
+        {
+            surface.window.request_redraw();
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_ui_tick + ui_iv));
+    }
+}
+
+impl ZLiveApp {
+    fn capture_window_state(&mut self) {
+        let Some(surface) = self.surface.as_ref() else {
+            return;
+        };
+        if surface.window.is_minimized().unwrap_or(false) {
+            return;
+        }
+        let maximized = surface.window.is_maximized();
+        let mut ws = self.config.window_state.unwrap_or(WindowState {
+            width: 1440,
+            height: 860,
+            x: None,
+            y: None,
+            maximized: false,
+        });
+        ws.maximized = maximized;
+        if !maximized {
+            let logical = surface
+                .window
+                .inner_size()
+                .to_logical::<u32>(surface.window.scale_factor());
+            if logical.width >= 600 && logical.height >= 400 {
+                ws.width = logical.width.clamp(1080, 3840);
+                ws.height = logical.height.clamp(680, 2160);
+            }
+            if let Ok(pos) = surface.window.outer_position()
+                && (-3200..=7680).contains(&pos.x)
+                && (-1800..=4320).contains(&pos.y)
+            {
+                ws.x = Some(pos.x);
+                ws.y = Some(pos.y);
+            }
+        }
+        if self.config.window_state != Some(ws) {
+            self.config.window_state = Some(ws);
+            self.config_dirty_since = Some(Instant::now());
+        }
+    }
+}

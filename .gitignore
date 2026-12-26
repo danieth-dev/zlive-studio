@@ -1,0 +1,7 @@
+/target/
+/dist/
+*.mp4
+*.log
+*.prev.log
+.DS_Store
+Thumbs.db
