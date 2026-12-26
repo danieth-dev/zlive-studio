@@ -1,13 +1,19 @@
 use std::collections::HashMap;
 
-use egui::{Color32, CornerRadius, CursorIcon, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
+use egui::{
+    Color32, CornerRadius, CursorIcon, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    Vec2,
+};
 use zlive_core::{
     CanvasKind, CropRect, Layer, LayerTransform, SnapGuides, SourceKind, StudioConfig, UndoStack,
     ViewportMode,
 };
 use zlive_gpu::{TEXTURE_ID_HORIZONTAL, TEXTURE_ID_VERTICAL};
 
+use crate::icons::{IconKind, paint_icon};
 use crate::theme;
+
+const STAGE_BOTTOM_BAR_H: f32 = 34.0;
 
 pub(crate) fn source_size_for_layer(
     layer: &Layer,
@@ -53,6 +59,8 @@ struct ActiveDrag {
 pub struct CanvasInteractionState {
     active_drag: Option<ActiveDrag>,
     snap_guides: Option<(CanvasKind, SnapGuides)>,
+    pub last_canvas_rects: HashMap<CanvasKind, Rect>,
+    pub last_hud_rect: Option<Rect>,
 }
 
 pub struct CanvasAction {
@@ -72,111 +80,131 @@ impl CanvasInteractionState {
         modal_open: bool,
     ) -> CanvasAction {
         let mut dirty = false;
+        self.last_canvas_rects.clear();
+        self.last_hud_rect = None;
 
         let stage_rect = ui.available_rect_before_wrap();
-        paint_subtle_stage_dots(ui.painter(), stage_rect);
+        let has_bottom_bar = stage_rect.height() >= 110.0 && !config.game_mode;
+        let stage_body = if has_bottom_bar {
+            Rect::from_min_max(
+                stage_rect.min,
+                Pos2::new(stage_rect.right(), stage_rect.bottom() - STAGE_BOTTOM_BAR_H),
+            )
+        } else {
+            stage_rect
+        };
+        let bar_rect = if has_bottom_bar {
+            Some(Rect::from_min_max(
+                Pos2::new(stage_rect.left(), stage_body.bottom()),
+                stage_rect.max,
+            ))
+        } else {
+            None
+        };
+
+        paint_subtle_stage_dots(ui.painter(), stage_body);
 
         if config.game_mode {
             dirty |= self.show_game_mode_banner(ui, config);
             return CanvasAction { dirty };
         }
 
-        let avail = stage_rect.shrink2(egui::vec2(18.0, 14.0));
-        if avail.width() < 60.0 || avail.height() < 60.0 {
-            return CanvasAction { dirty };
+        let avail = stage_body.shrink2(egui::vec2(18.0, 14.0));
+        if avail.width() >= 60.0 && avail.height() >= 60.0 {
+            match config.viewport_mode {
+                ViewportMode::Dual => {
+                    let gap = 20.0;
+                    let header_h = 24.0;
+                    let max_h = (avail.height() - header_h).max(40.0);
+                    let ar_h = CanvasKind::Horizontal.aspect_ratio();
+                    let ar_v = CanvasKind::Vertical.aspect_ratio();
+                    let total_ar = ar_h + ar_v;
+
+                    let height_by_width = ((avail.width() - gap) / total_ar).max(40.0);
+                    let canvas_h = max_h.min(height_by_width);
+                    let h_w = canvas_h * ar_h;
+                    let v_w = canvas_h * ar_v;
+                    let total_w = h_w + gap + v_w;
+                    let start_x = avail.center().x - total_w * 0.5;
+                    let start_y = avail.center().y - (canvas_h + header_h) * 0.5;
+
+                    let h_rect = Rect::from_min_size(
+                        Pos2::new(start_x, start_y + header_h),
+                        Vec2::new(h_w, canvas_h),
+                    );
+                    let v_rect = Rect::from_min_size(
+                        Pos2::new(start_x + h_w + gap, start_y + header_h),
+                        Vec2::new(v_w, canvas_h),
+                    );
+
+                    dirty |= self.draw_single_canvas(
+                        ui,
+                        config,
+                        history,
+                        CanvasKind::Horizontal,
+                        h_rect,
+                        active_canvas,
+                        selected_layer_id,
+                        layer_sizes,
+                        modal_open,
+                    );
+                    dirty |= self.draw_single_canvas(
+                        ui,
+                        config,
+                        history,
+                        CanvasKind::Vertical,
+                        v_rect,
+                        active_canvas,
+                        selected_layer_id,
+                        layer_sizes,
+                        modal_open,
+                    );
+                    self.last_canvas_rects.insert(CanvasKind::Horizontal, h_rect);
+                    self.last_canvas_rects.insert(CanvasKind::Vertical, v_rect);
+                }
+                ViewportMode::HorizontalOnly => {
+                    let rect = fit_rect_inside(avail, CanvasKind::Horizontal.aspect_ratio(), 24.0);
+                    dirty |= self.draw_single_canvas(
+                        ui,
+                        config,
+                        history,
+                        CanvasKind::Horizontal,
+                        rect,
+                        active_canvas,
+                        selected_layer_id,
+                        layer_sizes,
+                        modal_open,
+                    );
+                    self.last_canvas_rects.insert(CanvasKind::Horizontal, rect);
+                }
+                ViewportMode::VerticalOnly => {
+                    let rect = fit_rect_inside(avail, CanvasKind::Vertical.aspect_ratio(), 24.0);
+                    dirty |= self.draw_single_canvas(
+                        ui,
+                        config,
+                        history,
+                        CanvasKind::Vertical,
+                        rect,
+                        active_canvas,
+                        selected_layer_id,
+                        layer_sizes,
+                        modal_open,
+                    );
+                    self.last_canvas_rects.insert(CanvasKind::Vertical, rect);
+                }
+            }
         }
 
-        let active_rect: Option<Rect> = match config.viewport_mode {
-            ViewportMode::Dual => {
-                let gap = 20.0;
-                let header_h = 22.0;
-                let max_h = (avail.height() - header_h).max(40.0);
-                let ar_h = CanvasKind::Horizontal.aspect_ratio();
-                let ar_v = CanvasKind::Vertical.aspect_ratio();
-                let total_ar = ar_h + ar_v;
-
-                let height_by_width = ((avail.width() - gap) / total_ar).max(40.0);
-                let canvas_h = max_h.min(height_by_width);
-                let h_w = canvas_h * ar_h;
-                let v_w = canvas_h * ar_v;
-                let total_w = h_w + gap + v_w;
-                let start_x = avail.center().x - total_w * 0.5;
-                let start_y = avail.center().y - (canvas_h + header_h) * 0.5;
-
-                let h_rect = Rect::from_min_size(Pos2::new(start_x, start_y + header_h), Vec2::new(h_w, canvas_h));
-                let v_rect = Rect::from_min_size(
-                    Pos2::new(start_x + h_w + gap, start_y + header_h),
-                    Vec2::new(v_w, canvas_h),
-                );
-
-                dirty |= self.draw_single_canvas(
-                    ui,
-                    config,
-                    history,
-                    CanvasKind::Horizontal,
-                    h_rect,
-                    active_canvas,
-                    selected_layer_id,
-                    layer_sizes,
-                );
-                dirty |= self.draw_single_canvas(
-                    ui,
-                    config,
-                    history,
-                    CanvasKind::Vertical,
-                    v_rect,
-                    active_canvas,
-                    selected_layer_id,
-                    layer_sizes,
-                );
-                Some(if *active_canvas == CanvasKind::Horizontal {
-                    h_rect
-                } else {
-                    v_rect
-                })
-            }
-            ViewportMode::HorizontalOnly => {
-                let rect = fit_rect_inside(avail, CanvasKind::Horizontal.aspect_ratio(), 22.0);
-                dirty |= self.draw_single_canvas(
-                    ui,
-                    config,
-                    history,
-                    CanvasKind::Horizontal,
-                    rect,
-                    active_canvas,
-                    selected_layer_id,
-                    layer_sizes,
-                );
-                Some(rect)
-            }
-            ViewportMode::VerticalOnly => {
-                let rect = fit_rect_inside(avail, CanvasKind::Vertical.aspect_ratio(), 22.0);
-                dirty |= self.draw_single_canvas(
-                    ui,
-                    config,
-                    history,
-                    CanvasKind::Vertical,
-                    rect,
-                    active_canvas,
-                    selected_layer_id,
-                    layer_sizes,
-                );
-                Some(rect)
-            }
-        };
-
-        // Contextual floating action HUD pill at bottom-center of active canvas when a layer is selected
-        if !modal_open
-            && let (Some(canvas_rect), Some(sel_id)) = (active_rect, selected_layer_id.clone())
-            && canvas_rect.width() > 260.0
-        {
-            dirty |= self.show_floating_layer_hud(
-                ui.ctx(),
+        // Dedicated non-overlapping Stage Action Bar pinned below the canvases.
+        if let Some(br) = bar_rect {
+            self.last_hud_rect = Some(br);
+            dirty |= self.draw_stage_bottom_bar(
+                ui,
+                br,
                 config,
                 history,
                 *active_canvas,
-                &sel_id,
-                canvas_rect,
+                selected_layer_id.as_deref(),
                 layer_sizes,
             );
         }
@@ -185,104 +213,146 @@ impl CanvasInteractionState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn show_floating_layer_hud(
+    fn draw_stage_bottom_bar(
         &self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        bar_rect: Rect,
         config: &mut StudioConfig,
         history: &mut UndoStack<StudioConfig>,
         canvas: CanvasKind,
-        layer_id: &str,
-        canvas_rect: Rect,
+        selected_layer_id: Option<&str>,
         layer_sizes: &HashMap<String, [f32; 2]>,
     ) -> bool {
         let mut dirty = false;
-        let Some((layer_name, cur_sharpness)) = config
-            .active_scene()
-            .and_then(|s| s.layer(layer_id))
-            .map(|l| (l.name.clone(), l.transform(canvas).style.sharpness))
-        else {
-            return false;
-        };
+        let painter = ui.painter();
+        painter.rect_filled(bar_rect, CornerRadius::ZERO, theme::BG_CARD);
+        painter.line_segment(
+            [bar_rect.left_top(), bar_rect.right_top()],
+            Stroke::new(1.0, theme::BORDER_SUBTLE),
+        );
 
-        let anchor_pos = Pos2::new(canvas_rect.center().x, canvas_rect.bottom() - 12.0);
-        egui::Area::new(egui::Id::unique("zlive_floating_layer_hud"))
-            .order(egui::Order::Middle)
-            .pivot(egui::Align2::CENTER_BOTTOM)
-            .fixed_pos(anchor_pos)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(12, 14, 21, 232))
-                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
-                    .corner_radius(CornerRadius::same(20))
-                    .inner_margin(Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let short_name: String = if layer_name.chars().count() > 20 {
-                                format!("{}…", layer_name.chars().take(19).collect::<String>())
-                            } else {
-                                layer_name.clone()
-                            };
-                            ui.label(RichText::new(short_name).size(11.0).color(theme::TEXT_SECONDARY));
-                            ui.label(RichText::new("|").size(11.0).color(theme::BORDER_STRONG));
+        let inner = bar_rect.shrink2(egui::vec2(10.0, 4.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
 
-                            if hud_pill_btn(ui, "Ajustar", false).clicked() {
-                                history.push_snapshot(config.clone());
-                                if let Some(l) =
-                                    config.active_scene_mut().and_then(|s| s.layer_mut(layer_id))
-                                {
-                                    let (sw, sh) = source_size_for_layer(l, canvas, layer_sizes);
-                                    l.transform_mut(canvas).fit_to_canvas(canvas, sw, sh);
-                                    dirty = true;
-                                }
-                            }
-                            if hud_pill_btn(ui, "Rellenar", false).clicked() {
-                                history.push_snapshot(config.clone());
-                                if let Some(l) =
-                                    config.active_scene_mut().and_then(|s| s.layer_mut(layer_id))
-                                {
-                                    let (sw, sh) = source_size_for_layer(l, canvas, layer_sizes);
-                                    l.transform_mut(canvas).fill_canvas(canvas, sw, sh);
-                                    dirty = true;
-                                }
-                            }
-                            if hud_pill_btn(ui, "Centrar", false).clicked() {
-                                history.push_snapshot(config.clone());
-                                if let Some(l) =
-                                    config.active_scene_mut().and_then(|s| s.layer_mut(layer_id))
-                                {
-                                    l.transform_mut(canvas).center_on(canvas);
-                                    dirty = true;
-                                }
-                            }
-                            let cas_on = cur_sharpness > 0.05;
-                            let cas_label = if cas_on {
-                                format!("CAS {:.0}%", cur_sharpness * 100.0)
-                            } else {
-                                "CAS Off".to_string()
+                if let Some(sel_id) = selected_layer_id
+                    && let Some((layer_name, source_icon, dims_label, cur_sharpness)) = config
+                        .active_scene()
+                        .and_then(|s| s.layer(sel_id))
+                        .map(|l| {
+                            let t = l.transform(canvas);
+                            let icon = match l.kind {
+                                SourceKind::Display { .. } => IconKind::Monitor,
+                                SourceKind::Window { .. } => IconKind::Window,
+                                SourceKind::Image { .. } => IconKind::Image,
+                                SourceKind::SolidColor { .. } => IconKind::ColorSwatch,
                             };
-                            if hud_pill_btn(ui, &cas_label, cas_on).clicked() {
-                                history.push_snapshot(config.clone());
-                                if let Some(l) =
-                                    config.active_scene_mut().and_then(|s| s.layer_mut(layer_id))
-                                {
-                                    l.transform_mut(canvas).style.sharpness =
-                                        if cas_on { 0.0 } else { 0.35 };
-                                    dirty = true;
-                                }
-                            }
-                            if hud_pill_btn(ui, "Reset Crop", false).clicked() {
-                                history.push_snapshot(config.clone());
-                                if let Some(l) =
-                                    config.active_scene_mut().and_then(|s| s.layer_mut(layer_id))
-                                {
-                                    l.transform_mut(canvas).crop = CropRect::default();
-                                    dirty = true;
-                                }
-                            }
-                        });
-                    });
+                            (
+                                l.name.clone(),
+                                icon,
+                                format!("{}×{}", t.width.round() as i32, t.height.round() as i32),
+                                t.style.sharpness,
+                            )
+                        })
+                {
+                    let (icon_r, _) =
+                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    paint_icon(ui.painter(), icon_r, source_icon, theme::ACCENT_TEXT);
+
+                    let short_name: String = if layer_name.chars().count() > 22 {
+                        format!("{}…", layer_name.chars().take(21).collect::<String>())
+                    } else {
+                        layer_name
+                    };
+                    ui.label(theme::semibold(short_name, 11.5, theme::TEXT_PRIMARY));
+                    ui.label(theme::mono(dims_label, 10.5, theme::TEXT_MUTED));
+
+                    let (div_r, _) =
+                        ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [div_r.center_top(), div_r.center_bottom()],
+                        Stroke::new(1.0, theme::BORDER_STRONG),
+                    );
+
+                    if stage_bar_btn(ui, "Ajustar", false).clicked() {
+                        history.push_snapshot(config.clone());
+                        if let Some(l) =
+                            config.active_scene_mut().and_then(|s| s.layer_mut(sel_id))
+                        {
+                            let (sw, sh) = source_size_for_layer(l, canvas, layer_sizes);
+                            l.transform_mut(canvas).fit_to_canvas(canvas, sw, sh);
+                            dirty = true;
+                        }
+                    }
+                    if stage_bar_btn(ui, "Rellenar", false).clicked() {
+                        history.push_snapshot(config.clone());
+                        if let Some(l) =
+                            config.active_scene_mut().and_then(|s| s.layer_mut(sel_id))
+                        {
+                            let (sw, sh) = source_size_for_layer(l, canvas, layer_sizes);
+                            l.transform_mut(canvas).fill_canvas(canvas, sw, sh);
+                            dirty = true;
+                        }
+                    }
+                    if stage_bar_btn(ui, "Centrar", false).clicked() {
+                        history.push_snapshot(config.clone());
+                        if let Some(l) =
+                            config.active_scene_mut().and_then(|s| s.layer_mut(sel_id))
+                        {
+                            l.transform_mut(canvas).center_on(canvas);
+                            dirty = true;
+                        }
+                    }
+                    let cas_on = cur_sharpness > 0.05;
+                    let cas_label = if cas_on {
+                        format!("CAS {:.0}%", cur_sharpness * 100.0)
+                    } else {
+                        "CAS Off".to_string()
+                    };
+                    if stage_bar_btn(ui, &cas_label, cas_on).clicked() {
+                        history.push_snapshot(config.clone());
+                        if let Some(l) =
+                            config.active_scene_mut().and_then(|s| s.layer_mut(sel_id))
+                        {
+                            l.transform_mut(canvas).style.sharpness =
+                                if cas_on { 0.0 } else { 0.35 };
+                            dirty = true;
+                        }
+                    }
+                    if stage_bar_btn(ui, "Reset Crop", false).clicked() {
+                        history.push_snapshot(config.clone());
+                        if let Some(l) =
+                            config.active_scene_mut().and_then(|s| s.layer_mut(sel_id))
+                        {
+                            l.transform_mut(canvas).crop = CropRect::default();
+                            dirty = true;
+                        }
+                    }
+
+                    if ui.available_width() > 140.0 {
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new("Alt + tirador: recortar")
+                                        .size(10.5)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            },
+                        );
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Clic: seleccionar · Arrastrar: mover/escalar · Shift: libre · Alt+tirador: recorte · Ctrl+Z: deshacer",
+                        )
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                    );
+                }
             });
+        });
 
         dirty
     }
@@ -293,32 +363,36 @@ impl CanvasInteractionState {
         ui.scope_builder(egui::UiBuilder::new().max_rect(avail), |ui| {
             ui.centered_and_justified(|ui| {
                 egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .stroke(Stroke::new(1.0, theme::GAME_CYAN))
+                    .fill(theme::BG_MODAL)
+                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
                     .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::symmetric(28, 22))
+                    .inner_margin(Margin::symmetric(32, 24))
                     .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new("MODO JUEGO ACTIVO")
-                                    .size(16.0)
-                                    .strong()
-                                    .color(theme::GAME_CYAN),
-                            );
+                            let (icon_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                            paint_icon(ui.painter(), icon_r, IconKind::Gamepad, theme::GAME_CYAN);
+                            ui.add_space(6.0);
+                            ui.label(theme::semibold("MODO JUEGO ACTIVO", 16.0, theme::GAME_CYAN));
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(
-                                    "Preview pausado para dejar tu RTX 2060 libre para el juego.\nEl hilo dedicado zlive-engine sigue grabando a 60.00 fps exactos.",
+                                    "Preview pausado para dejar tu RTX 2060 libre para el juego.\nEl motor dedicado zlive-engine sigue componiendo y grabando a 60.00 fps exactos.",
                                 )
+                                .size(12.0)
                                 .color(theme::TEXT_SECONDARY),
                             );
-                            ui.add_space(12.0);
+                            ui.add_space(14.0);
                             if ui
                                 .add(
-                                    egui::Button::new(
-                                        RichText::new("Reactivar preview 1:1").color(theme::TEXT_PRIMARY),
-                                    )
-                                    .fill(theme::BG_ELEVATED),
+                                    egui::Button::new(theme::semibold(
+                                        "Reactivar preview 1:1",
+                                        12.0,
+                                        Color32::WHITE,
+                                    ))
+                                    .fill(theme::ACCENT)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(Vec2::new(190.0, 32.0)),
                                 )
                                 .clicked()
                             {
@@ -343,6 +417,7 @@ impl CanvasInteractionState {
         active_canvas: &mut CanvasKind,
         selected_layer_id: &mut Option<String>,
         layer_sizes: &HashMap<String, [f32; 2]>,
+        modal_open: bool,
     ) -> bool {
         let mut dirty = false;
         let is_active = *active_canvas == canvas;
@@ -353,7 +428,7 @@ impl CanvasInteractionState {
         };
 
         let painter = ui.painter();
-        let dot_pos = Pos2::new(rect.left() + 5.0, rect.top() - 11.0);
+        let dot_pos = Pos2::new(rect.left() + 5.0, rect.top() - 12.0);
         painter.circle_filled(
             dot_pos,
             3.5,
@@ -363,20 +438,42 @@ impl CanvasInteractionState {
                 theme::TEXT_MUTED
             },
         );
-        let caption = match canvas {
-            CanvasKind::Horizontal => "Horizontal · 1920×1080",
-            CanvasKind::Vertical => "Vertical · 1080×1920",
+        let (title, dims) = match canvas {
+            CanvasKind::Horizontal => ("Horizontal", "1920×1080"),
+            CanvasKind::Vertical => ("Vertical", "1080×1920"),
         };
-        painter.text(
-            Pos2::new(rect.left() + 14.0, rect.top() - 11.0),
-            egui::Align2::LEFT_CENTER,
-            caption,
-            egui::FontId::proportional(11.5),
+        let title_galley = egui::WidgetText::from(theme::semibold(
+            title,
+            11.5,
             if is_active {
                 theme::TEXT_PRIMARY
             } else {
                 theme::TEXT_SECONDARY
             },
+        ))
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            egui::TextStyle::Body,
+        );
+        let title_pos = Pos2::new(rect.left() + 14.0, rect.top() - 12.0 - title_galley.size().y * 0.5);
+        let title_w = title_galley.size().x;
+        painter.galley(
+            title_pos,
+            title_galley,
+            if is_active {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        );
+        painter.text(
+            Pos2::new(rect.left() + 20.0 + title_w, rect.top() - 12.0),
+            egui::Align2::LEFT_CENTER,
+            dims,
+            egui::FontId::monospace(10.5),
+            theme::TEXT_MUTED,
         );
 
         let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
@@ -384,13 +481,13 @@ impl CanvasInteractionState {
 
         painter.rect_stroke(
             rect.expand(1.0),
-            CornerRadius::same(5),
+            CornerRadius::same(4),
             Stroke::new(
                 if is_active { 1.5 } else { 1.0 },
                 if is_active {
                     theme::ACCENT
                 } else {
-                    theme::BORDER_SUBTLE
+                    theme::BORDER_STRONG
                 },
             ),
             StrokeKind::Outside,
@@ -429,15 +526,19 @@ impl CanvasInteractionState {
             })
         });
 
-        let hovered_handle = response.hover_pos().and_then(|hp| {
-            selected_rect_screen.and_then(|(srect, locked)| {
-                if locked {
-                    None
-                } else {
-                    hit_test_handle(srect, hp)
-                }
+        let hovered_handle = if modal_open {
+            None
+        } else {
+            response.hover_pos().and_then(|hp| {
+                selected_rect_screen.and_then(|(srect, locked)| {
+                    if locked {
+                        None
+                    } else {
+                        hit_test_handle(srect, hp)
+                    }
+                })
             })
-        });
+        };
 
         if let Some(handle) = hovered_handle {
             ui.ctx().set_cursor_icon(handle_cursor(handle));
@@ -448,7 +549,7 @@ impl CanvasInteractionState {
         {
             *active_canvas = canvas;
             // Use the pointer's press origin so fast drags (>9 px on the first move frame)
-            // still grab the exact resize handle the user clicked on!
+            // still grab the exact resize handle the user clicked on.
             let press_pos = ui
                 .input(|i| i.pointer.press_origin())
                 .or_else(|| response.interact_pointer_pos());
@@ -650,7 +751,7 @@ impl CanvasInteractionState {
     }
 }
 
-fn hud_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+fn stage_bar_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
     ui.add(
         egui::Button::new(
             RichText::new(label).size(11.0).color(if active {
@@ -662,21 +763,29 @@ fn hud_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response 
         .fill(if active {
             theme::ACCENT_SOFT
         } else {
-            Color32::TRANSPARENT
+            theme::BG_ELEVATED
         })
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(12)),
+        .stroke(Stroke::new(
+            1.0,
+            if active {
+                theme::ACCENT
+            } else {
+                theme::BORDER_SUBTLE
+            },
+        ))
+        .corner_radius(CornerRadius::same(5))
+        .min_size(Vec2::new(0.0, 22.0)),
     )
 }
 
 fn paint_subtle_stage_dots(painter: &egui::Painter, rect: Rect) {
-    let step = 22.0;
-    let dot_col = Color32::from_rgba_unmultiplied(255, 255, 255, 10);
-    let mut y = rect.top() + 11.0;
+    let step = 24.0;
+    let dot_col = Color32::from_rgba_unmultiplied(255, 255, 255, 8);
+    let mut y = rect.top() + 12.0;
     while y < rect.bottom() {
-        let mut x = rect.left() + 11.0;
+        let mut x = rect.left() + 12.0;
         while x < rect.right() {
-            painter.circle_filled(Pos2::new(x, y), 0.9, dot_col);
+            painter.circle_filled(Pos2::new(x, y), 0.85, dot_col);
             x += step;
         }
         y += step;

@@ -4,6 +4,7 @@
 mod canvas_view;
 mod dock;
 mod engine;
+mod icons;
 mod studio_ui;
 mod theme;
 
@@ -490,7 +491,7 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                 });
                 let primitives = egui_ctx
                     .tessellate(full_output.shapes, full_output.pixels_per_point);
-                offscreen.begin_frame(&gpu, [0.035, 0.039, 0.059, 1.0]);
+                offscreen.begin_frame(&gpu, theme::CLEAR_COLOR_RGBA);
                 painter.paint(
                     &gpu,
                     offscreen.size(),
@@ -509,7 +510,7 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                 Ok(())
             };
 
-            // Proof 1: Default OBS-style resizable dock layout (7 panes)
+            // Proof 1: Default Obsidian Crimson (Negro & Rojo) 7-pane workspace
             for _ in 0..3 {
                 render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
             }
@@ -519,10 +520,139 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                 &mut ui_cfg,
                 &mut history,
                 vec![],
-                Some(&out_dir.join("proof_1_default_docks.png")),
+                Some(&out_dir.join("proof_1_obsidian_crimson_default.png")),
             )?;
 
-            // Proof 2: Drag left separator wider by +120px, undock Escenas as floating window, move over stage!
+            // Proof 2: Layer selected on canvas (crimson handles, non-overlapping bottom bar, active Inspector)
+            if let Some(first_layer) = ui_cfg
+                .active_scene()
+                .and_then(|s| s.layers.last())
+                .map(|l| l.id.clone())
+            {
+                ui_state.selected_layer_id = Some(first_layer);
+            }
+            for _ in 0..2 {
+                render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
+            }
+            render_frame(
+                &mut painter,
+                &mut ui_state,
+                &mut ui_cfg,
+                &mut history,
+                vec![],
+                Some(&out_dir.join("proof_2_canvas_selected_and_inspector.png")),
+            )?;
+
+            // Proof 3: Active LIVE (2 destinations) + Recording (HEVC CQP 19) state
+            let mut live_cfg = ui_cfg.clone();
+            let mut live_dests = Vec::new();
+            for (i, d) in live_cfg.destinations.iter_mut().enumerate() {
+                if i < 2 {
+                    d.enabled = true;
+                    d.stream_key = "selftest_key".to_string();
+                    live_dests.push(zlive_stream::DestinationRuntimeStats {
+                        id: d.id.clone(),
+                        name: d.name.clone(),
+                        canvas: d.canvas,
+                        state: zlive_stream::DestinationConnectionState::Live,
+                        bitrate_kbps: if i == 0 { 6000 } else { 4500 },
+                        dropped_frames: 0,
+                        uptime_secs: 862.0,
+                        reconnect_attempts: 0,
+                        next_retry_secs: 0.0,
+                        last_error: None,
+                    });
+                }
+            }
+            let live_rec_stats = zlive_encode::RecordingStats {
+                active: true,
+                elapsed_secs: 862.0,
+                bytes_written: 883_425_280,
+                video_frames: 51_720,
+                ..Default::default()
+            };
+            let live_stream_stats = zlive_stream::StreamStats {
+                active: true,
+                elapsed_secs: 862.0,
+                live_count: 2,
+                total_count: 2,
+                total_kbps: 10500,
+                total_dropped_frames: 0,
+                destinations: live_dests,
+            };
+            let live_telem = zlive_core::EngineTelemetry {
+                active_nvenc_sessions: 3,
+                stream_kbps: 10500,
+                ..telem.clone()
+            };
+            for frame_i in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1600.0, 900.0),
+                    )),
+                    time: Some(10.0 + frame_i as f64 * 0.25),
+                    events: vec![],
+                    ..Default::default()
+                };
+                let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
+                    let _ = ui_state.render(
+                        ui,
+                        &mut live_cfg,
+                        &mut history,
+                        &displays,
+                        &windows,
+                        &layer_sizes,
+                        &audio,
+                        &[],
+                        &[],
+                        &live_rec_stats,
+                        &live_stream_stats,
+                        &live_telem,
+                    );
+                });
+                let primitives = egui_ctx
+                    .tessellate(full_output.shapes, full_output.pixels_per_point);
+                offscreen.begin_frame(&gpu, theme::CLEAR_COLOR_RGBA);
+                painter.paint(
+                    &gpu,
+                    offscreen.size(),
+                    1.0,
+                    &primitives,
+                    &mut full_output.textures_delta,
+                );
+                gpu.flush();
+                if frame_i == 1 {
+                    let rgba = offscreen.readback_rgba(&gpu)?;
+                    let img = image::RgbaImage::from_raw(1600, 900, rgba)
+                        .ok_or_else(|| anyhow!("failed constructing RgbaImage"))?;
+                    let p = out_dir.join("proof_3_live_and_recording_state.png");
+                    img.save(&p)?;
+                    println!("Saved UI proof screenshot: {}", p.display());
+                }
+            }
+
+            // Proof 4: Tabbed Ajustes de ZLive modal (Stream tab active, zero cutoff)
+            ui_state.dock_state = dock::default_dock_state();
+            ui_state.show_settings = true;
+            ui_state.settings_tab = studio_ui::SettingsTab::Stream;
+            for _ in 0..2 {
+                render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
+            }
+            render_frame(
+                &mut painter,
+                &mut ui_state,
+                &mut ui_cfg,
+                &mut history,
+                vec![],
+                Some(&out_dir.join("proof_4_settings_modal_tabs.png")),
+            )?;
+            ui_state.show_settings = false;
+
+            // Proof 5: Drag left separator wider + undock Escenas as a floating window
+            for _ in 0..2 {
+                render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
+            }
             let scenes_r = ui_state.last_pane_rects[&dock::StudioPane::Scenes];
             let vp_r = ui_state.last_pane_rects[&dock::StudioPane::Viewport];
             let sep_x = (scenes_r.right() + vp_r.left()) * 0.5;
@@ -549,38 +679,13 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
             for _ in 0..3 {
                 render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
             }
-            if let Some(first_layer) = ui_cfg
-                .active_scene()
-                .and_then(|s| s.layers.last())
-                .map(|l| l.id.clone())
-            {
-                ui_state.selected_layer_id = Some(first_layer);
-            }
-            for _ in 0..2 {
-                render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
-            }
             render_frame(
                 &mut painter,
                 &mut ui_state,
                 &mut ui_cfg,
                 &mut history,
                 vec![],
-                Some(&out_dir.join("proof_2_resized_and_floating.png")),
-            )?;
-
-            // Proof 3: Open Ajustes de ZLive modal (bright foreground card, backdrop behind)
-            ui_state.dock_state = dock::default_dock_state();
-            ui_state.show_settings = true;
-            for _ in 0..2 {
-                render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
-            }
-            render_frame(
-                &mut painter,
-                &mut ui_state,
-                &mut ui_cfg,
-                &mut history,
-                vec![],
-                Some(&out_dir.join("proof_3_settings_modal.png")),
+                Some(&out_dir.join("proof_5_floating_dock_resized.png")),
             )?;
 
             drop(audio);
@@ -813,7 +918,7 @@ impl ZLiveApp {
         let screen_size = surface.swap_chain.size();
         surface
             .swap_chain
-            .begin_frame(&self.ui_gpu, [0.035, 0.039, 0.059, 1.0]);
+            .begin_frame(&self.ui_gpu, theme::CLEAR_COLOR_RGBA);
         surface.painter.paint(
             &self.ui_gpu,
             screen_size,

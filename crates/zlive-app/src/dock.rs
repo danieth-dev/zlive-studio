@@ -66,18 +66,18 @@ pub fn default_dock_state() -> DockState<StudioPane> {
     let main = dock.main_surface_mut();
 
     let [top_area, bottom_area] =
-        main.split_below(NodeIndex::root(), 0.70, vec![StudioPane::AudioMixer]);
+        main.split_below(NodeIndex::root(), 0.69, vec![StudioPane::AudioMixer]);
     let [_audio, bottom_right] =
-        main.split_right(bottom_area, 0.53, vec![StudioPane::Destinations]);
+        main.split_right(bottom_area, 0.50, vec![StudioPane::Destinations]);
     let [_dest, _controls] =
-        main.split_right(bottom_right, 0.48, vec![StudioPane::ControlRoom]);
+        main.split_right(bottom_right, 0.50, vec![StudioPane::ControlRoom]);
 
     let [viewport_area, left_col] =
-        main.split_left(top_area, 0.20, vec![StudioPane::Scenes]);
+        main.split_left(top_area, 0.19, vec![StudioPane::Scenes]);
     let [_scenes, _sources] =
-        main.split_below(left_col, 0.42, vec![StudioPane::Sources]);
+        main.split_below(left_col, 0.40, vec![StudioPane::Sources]);
     let [_viewport, _inspector] =
-        main.split_right(viewport_area, 0.77, vec![StudioPane::Inspector]);
+        main.split_right(viewport_area, 0.78, vec![StudioPane::Inspector]);
 
     dock.with_translations(spanish_dock_translations())
 }
@@ -95,21 +95,21 @@ pub fn load_dock_state(config: &StudioConfig) -> DockState<StudioPane> {
 pub fn obsidian_dock_style(egui_style: &egui::Style) -> Style {
     let mut style = Style::from_egui(egui_style);
 
-    style.dock_area_padding = Some(Margin::same(4));
+    style.dock_area_padding = Some(Margin::same(5));
     style.main_surface_border_stroke = Stroke::new(1.0, theme::BORDER_SUBTLE);
     style.main_surface_border_rounding = CornerRadius::same(6);
 
     // Generous interactive separator hit width so resizing panes feels effortless like OBS.
-    style.separator.width = 3.0;
+    style.separator.width = 4.0;
     style.separator.extra_interact_width = 7.0;
     style.separator.color_idle = theme::BG_CANVAS;
     style.separator.color_hovered = theme::ACCENT;
-    style.separator.color_dragged = theme::ACCENT;
+    style.separator.color_dragged = theme::ACCENT_HOVER;
 
-    style.tab_bar.height = 26.0;
+    style.tab_bar.height = 28.0;
     style.tab_bar.bg_fill = theme::BG_CARD;
     style.tab_bar.hline_color = theme::BORDER_SUBTLE;
-    style.tab_bar.inner_margin = Margin::symmetric(4, 2);
+    style.tab_bar.inner_margin = Margin::symmetric(6, 2);
     style.tab_bar.corner_radius = CornerRadius {
         nw: 6,
         ne: 6,
@@ -125,7 +125,7 @@ pub fn obsidian_dock_style(egui_style: &egui::Style) -> Style {
         sw: 6,
         se: 6,
     };
-    style.tab.tab_body.inner_margin = Margin::same(6);
+    style.tab.tab_body.inner_margin = Margin::same(8);
 
     style.tab.active.bg_fill = theme::BG_PANEL;
     style.tab.active.text_color = theme::TEXT_PRIMARY;
@@ -137,7 +137,7 @@ pub fn obsidian_dock_style(egui_style: &egui::Style) -> Style {
         se: 0,
     };
 
-    style.tab.focused.bg_fill = theme::BG_ELEVATED;
+    style.tab.focused.bg_fill = theme::ACCENT_SOFT;
     style.tab.focused.text_color = theme::TEXT_PRIMARY;
     style.tab.focused.outline_color = theme::ACCENT;
     style.tab.focused.corner_radius = CornerRadius {
@@ -160,7 +160,7 @@ pub fn obsidian_dock_style(egui_style: &egui::Style) -> Style {
     style.tab.inactive_with_kb_focus = style.tab.hovered.clone();
 
     style.overlay.overlay_type = egui_dock::OverlayType::Widgets;
-    style.overlay.selection_color = theme::ACCENT.linear_multiply(0.32);
+    style.overlay.selection_color = theme::ACCENT.linear_multiply(0.26);
     style.overlay.selection_stroke_width = 1.5;
 
     style.buttons.close_tab_color = theme::TEXT_MUTED;
