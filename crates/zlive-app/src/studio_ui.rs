@@ -22,7 +22,7 @@ use crate::dock::{
     StudioPane, default_dock_state, is_pane_open, load_dock_state, obsidian_dock_style,
     toggle_pane,
 };
-use crate::icons::{IconKind, icon_button, icon_label_button, paint_icon};
+use crate::icons::{IconKind, icon_button, icon_label_button, paint_icon, paint_platform_icon};
 use crate::theme;
 
 #[derive(Default)]
@@ -2566,12 +2566,10 @@ impl StudioUiState {
                                             CanvasKind::Horizontal => "16:9",
                                             CanvasKind::Vertical => "9:16",
                                         };
-                                        let [r, g, b] = platform.accent_rgb();
-                                        let dot_col = Color32::from_rgb(r, g, b);
                                         let btn = ui.add(
                                             egui::Button::new(
                                                 RichText::new(format!(
-                                                    "    {}  ·  {aspect}",
+                                                    "      {}  ·  {aspect}",
                                                     platform.label()
                                                 ))
                                                 .size(12.0)
@@ -2580,11 +2578,11 @@ impl StudioUiState {
                                             .fill(Color32::TRANSPARENT)
                                             .stroke(Stroke::NONE),
                                         );
-                                        ui.painter().circle_filled(
-                                            pos2(btn.rect.left() + 11.0, btn.rect.center().y),
-                                            3.5,
-                                            dot_col,
+                                        let ico_r = Rect::from_center_size(
+                                            pos2(btn.rect.left() + 13.0, btn.rect.center().y),
+                                            Vec2::splat(14.0),
                                         );
+                                        paint_platform_icon(ui.painter(), ico_r, platform);
                                         if btn.clicked() {
                                             let dest = DestinationConfig {
                                                 id: Uuid::new_v4().to_string(),
@@ -2668,16 +2666,17 @@ impl StudioUiState {
                         }
                         _ => (Color32::TRANSPARENT, Stroke::NONE),
                     };
-                    let [r, g, b] = dest.platform.accent_rgb();
-                    let brand_col = Color32::from_rgb(r, g, b);
-
-                    let frame_resp = egui::Frame::new()
+                    let _frame_resp = egui::Frame::new()
                         .fill(row_fill)
                         .stroke(row_stroke)
                         .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 5))
+                        .inner_margin(Margin::symmetric(6, 5))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (ico_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                                paint_platform_icon(ui.painter(), ico_r, dest.platform);
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
                                     ui.horizontal(|ui| {
@@ -2816,15 +2815,6 @@ impl StudioUiState {
                                 );
                             });
                         });
-
-                    // Subtle 3px left platform identity accent bar
-                    let fr = frame_resp.response.rect;
-                    let rail = Rect::from_min_max(
-                        fr.left_top() + vec2(0.0, 5.0),
-                        pos2(fr.left() + 3.0, fr.bottom() - 5.0),
-                    );
-                    ui.painter()
-                        .rect_filled(rail, CornerRadius::same(2), brand_col);
                 }
             });
     }

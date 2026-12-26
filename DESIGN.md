@@ -67,7 +67,7 @@ Todos los contrastes están validados por tests automáticos en `crates/zlive-ap
 
 ### Reglas de `egui_dock`
 - **Tilling plano sin "carpetitas":** Todos los paneles comparten el mismo plano `BG_PANEL` dividido únicamente por líneas hairline de `1 px` (`BORDER_SUBTLE`), sin contornos de pestaña ni bordes dobles, manteniendo arrastre, redimensionado y desacoplamiento completos.
-- **Listas silenciosas sin "cajas dentro de cajas":** Las filas de `Escenas`, `Fuentes` y `Multistreams` son transparentes y sin borde en reposo; solo muestran fondo al seleccionar o en hover.
+- **Listas silenciosas sin "cajas dentro de cajas":** Las filas de `Escenas`, `Fuentes` y `Multistream` son transparentes y sin borde en reposo; solo muestran fondo al seleccionar o en hover.
 - **Una sola `×` por pestaña:** `.show_leaf_close_all_buttons(false)` obligatorio para evitar dobles botones de cierre.
 - **Sin encabezados redundantes:** Si la pestaña del dock ya dice `Escenas`, `Fuentes` o `Multistreams`, no repetir un título grande idéntico dentro del panel; usar una mini-barra contextual con contador + botón de acción (`+ Nueva`, `+ Fuente`, `+ Añadir`).
 - **Bloqueo de diseño:** Botón `Libre / Bloqueado` en la barra superior y menú `Paneles` con `Restablecer diseño`.
@@ -80,7 +80,7 @@ Todos los contrastes están validados por tests automáticos en `crates/zlive-ap
 | **Lienzo** | Previsualización `16:9` / `9:16` (o `Doble`), manipulación directa (mover/escalar/`Alt+tirador` recorte) y **barra inferior dedicada** con acciones rápidas (`Ajustar`, `Rellenar`, `Centrar`, `Copiar a 9:16` solo en vista Doble) + `X / Y / W / H` arrastrables con `Ctrl+Z` agrupado. Se adapta automáticamente a 2 filas si el panel es estrecho (`< 760 px` en Doble / `< 660 px` en vista simple). |
 | **Inspector** | Exclusivamente 2 pestañas: **`Imagen`** (Nitidez con tooltip CAS, Esquinas, Borde, Sombra, Opacidad, Contraste, Saturación, Brillo) y **`Recorte`** (Izquierda, Derecha, Arriba, Abajo). |
 | **Mezclador de Audio** | Faders de precisión con marca `0 dB`, bus `LIVE`, pistas de grabación `1–4`, captura por app WASAPI y alternancia Horizontal/Vertical estilo OBS 31. |
-| **Multistreams** | 3 plataformas por defecto (`Twitch 16:9`, `YouTube 16:9`, `TikTok 9:16`), menú `+ Añadir` para cualquier plataforma (Twitch, YouTube, Kick, TikTok, Instagram, RTMP Personalizado) y eliminación libre de cualquier canal desde su modal. |
+| **Multistream** | 3 plataformas por defecto (`Twitch 16:9`, `YouTube 16:9`, `TikTok 9:16`) con iconos vectoriales reales de cada marca, menú `+ Añadir` para cualquier plataforma (Twitch, YouTube, Kick, TikTok, Instagram, RTMP Personalizado) y eliminación libre de cualquier canal desde su modal. |
 | **Controles** | CTAs principales (`Iniciar Directo` / `Grabar`), acceso rápido a carpeta de grabaciones y resumen de estado de hardware/audio/grabación. |
 
 ---

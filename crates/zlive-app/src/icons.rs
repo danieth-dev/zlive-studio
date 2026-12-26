@@ -470,3 +470,142 @@ pub fn icon_label_button(
 
     resp
 }
+
+/// Paints crisp, recognizable vector brand icons for streaming platforms (Twitch, YouTube,
+/// TikTok, Kick, Instagram, Custom RTMP) without external bitmap assets.
+pub fn paint_platform_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    platform: zlive_core::PlatformKind,
+) {
+    use zlive_core::PlatformKind;
+
+    let s = rect.width().min(rect.height());
+    let c = rect.center();
+    let sq = Rect::from_center_size(c, Vec2::splat(s));
+    let p = |nx: f32, ny: f32| pos2(sq.left() + nx * s, sq.top() + ny * s);
+
+    match platform {
+        PlatformKind::YouTube => {
+            let pill = Rect::from_center_size(c, vec2(s, s * 0.72));
+            painter.rect_filled(pill, CornerRadius::same((s * 0.20).round() as u8), Color32::from_rgb(255, 0, 0));
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(0.41, 0.34), p(0.41, 0.66), p(0.67, 0.50)],
+                Color32::WHITE,
+                Stroke::NONE,
+            ));
+        }
+        PlatformKind::Twitch => {
+            let purple = Color32::from_rgb(145, 70, 255);
+            // Outer purple speech-bubble body + bottom pointer tail
+            let body = Rect::from_min_max(p(0.08, 0.08), p(0.92, 0.78));
+            painter.rect_filled(body, CornerRadius::same((s * 0.16).round() as u8), purple);
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(0.28, 0.76), p(0.28, 0.94), p(0.48, 0.76)],
+                purple,
+                Stroke::NONE,
+            ));
+            // Inner white screen
+            let screen = Rect::from_min_max(p(0.22, 0.20), p(0.80, 0.64));
+            painter.rect_filled(screen, CornerRadius::same(1), Color32::WHITE);
+            // Iconic twin vertical Twitch eyes
+            let eye_w = (s * 0.09).max(1.4);
+            let eye_h = s * 0.22;
+            painter.rect_filled(
+                Rect::from_center_size(p(0.44, 0.41), vec2(eye_w, eye_h)),
+                CornerRadius::ZERO,
+                purple,
+            );
+            painter.rect_filled(
+                Rect::from_center_size(p(0.64, 0.41), vec2(eye_w, eye_h)),
+                CornerRadius::ZERO,
+                purple,
+            );
+        }
+        PlatformKind::TikTok => {
+            painter.rect(
+                sq,
+                CornerRadius::same((s * 0.22).round() as u8),
+                Color32::from_rgb(10, 10, 13),
+                Stroke::new(1.0, Color32::from_rgb(44, 44, 54)),
+                egui::StrokeKind::Inside,
+            );
+            let draw_note = |dx: f32, dy: f32, col: Color32| {
+                let off = vec2(dx, dy);
+                let stem_w = (s * 0.13).max(1.5);
+                // Vertical stem
+                painter.line_segment(
+                    [p(0.55, 0.22) + off, p(0.55, 0.64) + off],
+                    Stroke::new(stem_w, col),
+                );
+                // Top flag curve
+                painter.line_segment(
+                    [p(0.55, 0.24) + off, p(0.75, 0.34) + off],
+                    Stroke::new(stem_w, col),
+                );
+                // Bottom note head (ring)
+                painter.circle_stroke(
+                    p(0.41, 0.66) + off,
+                    s * 0.14,
+                    Stroke::new(stem_w, col),
+                );
+            };
+            let shift = (s * 0.055).max(0.8);
+            draw_note(-shift, -shift * 0.6, Color32::from_rgb(37, 244, 238)); // Cyan
+            draw_note(shift, shift * 0.6, Color32::from_rgb(254, 44, 85)); // Magenta
+            draw_note(0.0, 0.0, Color32::WHITE);
+        }
+        PlatformKind::Kick => {
+            let neon = Color32::from_rgb(83, 252, 24);
+            painter.rect(
+                sq,
+                CornerRadius::same((s * 0.22).round() as u8),
+                Color32::from_rgb(10, 10, 13),
+                Stroke::new(1.0, Color32::from_rgb(44, 44, 54)),
+                egui::StrokeKind::Inside,
+            );
+            // Iconic blocky pixel "K" in Kick neon green
+            // Left vertical bar
+            painter.rect_filled(
+                Rect::from_min_max(p(0.22, 0.18), p(0.42, 0.82)),
+                CornerRadius::ZERO,
+                neon,
+            );
+            // Center junction block
+            painter.rect_filled(
+                Rect::from_min_max(p(0.42, 0.40), p(0.60, 0.60)),
+                CornerRadius::ZERO,
+                neon,
+            );
+            // Upper-right stepped arm
+            painter.rect_filled(
+                Rect::from_min_max(p(0.56, 0.18), p(0.78, 0.40)),
+                CornerRadius::ZERO,
+                neon,
+            );
+            // Lower-right stepped leg
+            painter.rect_filled(
+                Rect::from_min_max(p(0.56, 0.60), p(0.78, 0.82)),
+                CornerRadius::ZERO,
+                neon,
+            );
+        }
+        PlatformKind::Instagram => {
+            let rose = Color32::from_rgb(225, 48, 108);
+            painter.rect_filled(sq, CornerRadius::same((s * 0.24).round() as u8), rose);
+            let sw = (s * 0.095).max(1.2);
+            let inner = Rect::from_min_max(p(0.18, 0.18), p(0.82, 0.82));
+            painter.rect_stroke(
+                inner,
+                CornerRadius::same((s * 0.16).round() as u8),
+                Stroke::new(sw, Color32::WHITE),
+                egui::StrokeKind::Middle,
+            );
+            painter.circle_stroke(c, s * 0.16, Stroke::new(sw, Color32::WHITE));
+            painter.circle_filled(p(0.70, 0.30), (s * 0.055).max(1.0), Color32::WHITE);
+        }
+        PlatformKind::Custom => {
+            paint_icon(painter, sq, IconKind::Broadcast, Color32::from_rgb(96, 165, 250));
+        }
+    }
+}
