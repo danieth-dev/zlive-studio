@@ -490,17 +490,6 @@ impl StudioUiState {
                             })
                             .min_size(Vec2::new(0.0, 22.0));
                             let resp = ui.add(btn);
-                            if active {
-                                let r = resp.rect;
-                                ui.painter().rect_filled(
-                                    Rect::from_min_max(
-                                        pos2(r.left() + 6.0, r.bottom() - 2.0),
-                                        pos2(r.right() - 6.0, r.bottom()),
-                                    ),
-                                    CornerRadius::same(1),
-                                    theme::ACCENT,
-                                );
-                            }
                             if resp.clicked() {
                                 config.viewport_mode = mode;
                                 match mode {
@@ -1149,14 +1138,6 @@ impl StudioUiState {
                         ui.painter()
                             .rect_filled(row_rect, CornerRadius::same(6), bg_fill);
                     }
-                    if is_active {
-                        let rail = Rect::from_min_max(
-                            row_rect.left_top() + vec2(0.0, 5.0),
-                            pos2(row_rect.left() + 2.5, row_rect.bottom() - 5.0),
-                        );
-                        ui.painter()
-                            .rect_filled(rail, CornerRadius::same(2), theme::ACCENT);
-                    }
 
                     let inner = row_rect.shrink2(vec2(9.0, 3.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
@@ -1567,14 +1548,6 @@ impl StudioUiState {
                         ui.painter()
                             .rect_filled(row_rect, CornerRadius::same(6), bg_fill);
                     }
-                    if is_selected {
-                        let rail = Rect::from_min_max(
-                            row_rect.left_top() + vec2(0.0, 5.0),
-                            pos2(row_rect.left() + 2.5, row_rect.bottom() - 5.0),
-                        );
-                        ui.painter()
-                            .rect_filled(rail, CornerRadius::same(2), theme::ACCENT);
-                    }
 
                     let inner = row_rect.shrink2(vec2(7.0, 3.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
@@ -1928,7 +1901,7 @@ impl StudioUiState {
                                 AudioSourceKind::Application { .. } => IconKind::AppAudio,
                             };
 
-                            let frame_resp = egui::Frame::new()
+                            let _frame_resp = egui::Frame::new()
                                 .fill(theme::BG_ELEVATED)
                                 .stroke(Stroke::new(
                                     1.0,
@@ -2205,17 +2178,6 @@ impl StudioUiState {
                                                 ))
                                                 .min_size(vec2(17.0, 17.0));
                                                 let p_resp = ui.add(pill);
-                                                if on {
-                                                    let pr = p_resp.rect;
-                                                    ui.painter().rect_filled(
-                                                        Rect::from_min_max(
-                                                            pos2(pr.left() + 3.0, pr.bottom() - 2.0),
-                                                            pos2(pr.right() - 3.0, pr.bottom()),
-                                                        ),
-                                                        CornerRadius::same(1),
-                                                        theme::ACCENT,
-                                                    );
-                                                }
                                                 if p_resp.clicked() {
                                                     ch.toggle_track(trk);
                                                     signals.config_dirty = true;
@@ -2225,18 +2187,6 @@ impl StudioUiState {
                                         });
                                     });
                                 });
-
-                            if ch.muted {
-                                let r = frame_resp.response.rect;
-                                ui.painter().rect_filled(
-                                    Rect::from_min_max(
-                                        r.left_top() + vec2(4.0, 0.0),
-                                        pos2(r.right() - 4.0, r.top() + 2.5),
-                                    ),
-                                    CornerRadius::same(1),
-                                    theme::LIVE_RED,
-                                );
-                            }
                         }
                     });
                 });
@@ -2278,7 +2228,7 @@ impl StudioUiState {
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::symmetric(9, 6));
 
-                        let inner_resp = frame.show(ui, |ui| {
+                        let _inner_resp = frame.show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 let (ir, _) =
@@ -2443,17 +2393,6 @@ impl StudioUiState {
                                             ))
                                             .min_size(Vec2::new(19.0, 19.0));
                                             let p_resp = ui.add(pill);
-                                            if on {
-                                                let pr = p_resp.rect;
-                                                ui.painter().rect_filled(
-                                                    Rect::from_min_max(
-                                                        pos2(pr.left() + 4.0, pr.bottom() - 2.0),
-                                                        pos2(pr.right() - 4.0, pr.bottom()),
-                                                    ),
-                                                    CornerRadius::same(1),
-                                                    theme::ACCENT,
-                                                );
-                                            }
                                             if p_resp
                                                 .on_hover_text(format!(
                                                     "Incluir en pista MP4 {}",
@@ -2572,16 +2511,6 @@ impl StudioUiState {
                                 );
                             });
                         });
-
-                        if ch.muted {
-                            let r = inner_resp.response.rect;
-                            let rail = Rect::from_min_max(
-                                r.left_top() + vec2(0.0, 4.0),
-                                pos2(r.left() + 3.0, r.bottom() - 4.0),
-                            );
-                            ui.painter()
-                                .rect_filled(rail, CornerRadius::same(2), theme::LIVE_RED);
-                        }
                     }
                 });
         }
@@ -3359,17 +3288,6 @@ impl StudioUiState {
                         })
                         .min_size(Vec2::new(tab_w, 24.0));
                         let resp = ui.add(btn);
-                        if on {
-                            let r = resp.rect;
-                            ui.painter().rect_filled(
-                                Rect::from_min_max(
-                                    pos2(r.left() + 8.0, r.bottom() - 2.0),
-                                    pos2(r.right() - 8.0, r.bottom()),
-                                ),
-                                CornerRadius::same(1),
-                                theme::ACCENT,
-                            );
-                        }
                         if resp.clicked() {
                             self.inspector_tab = tab;
                         }
@@ -4731,14 +4649,6 @@ impl StudioUiState {
                                 stroke,
                                 StrokeKind::Inside,
                             );
-                            if on {
-                                let rail = Rect::from_min_max(
-                                    tab_r.left_top() + vec2(0.0, 5.0),
-                                    pos2(tab_r.left() + 3.0, tab_r.bottom() - 5.0),
-                                );
-                                ui.painter()
-                                    .rect_filled(rail, CornerRadius::same(2), theme::ACCENT);
-                            }
                             let ir = Rect::from_center_size(
                                 pos2(tab_r.left() + 18.0, tab_r.center().y),
                                 Vec2::splat(13.0),
