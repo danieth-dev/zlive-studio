@@ -34,17 +34,21 @@ VSOut vs_fullscreen(uint vid : SV_VertexID)
     return o;
 }
 
-// Exact Rec.709 Studio Range (Y: 16..235) matching NVENC BT.709 VUI tags.
+// Exact Rec.709 Studio Range (Y: 16..235) with 1:1 pixel-exact Load() (zero bilinear softening).
 float ps_luma_y(VSOut inp) : SV_TARGET
 {
-    float3 rgb = src_bgra.Sample(linear_samp, inp.uv).rgb;
+    float3 rgb = src_bgra.Load(int3(int2(inp.pos.xy), 0)).rgb;
     return saturate(0.0627451 + dot(rgb, float3(0.1825859, 0.6142306, 0.0620071)));
 }
 
-// Exact Rec.709 Studio Range (Cb/Cr: 16..240) 4:2:0 bilinear chroma downsample.
+// Exact Rec.709 Studio Range (Cb/Cr: 16..240) 4:2:0 cosited-left (chroma_sample_loc_type = 0)
+// matching ITU-T H.264/HEVC Rec.709 decoders (VLC, YouTube, Twitch, Premiere, DaVinci).
 float2 ps_chroma_uv(VSOut inp) : SV_TARGET
 {
-    float3 rgb = src_bgra.Sample(linear_samp, inp.uv).rgb;
+    uint w, h;
+    src_bgra.GetDimensions(w, h);
+    float2 cosited_uv = float2(inp.uv.x - 0.5 / max((float)w, 1.0), inp.uv.y);
+    float3 rgb = src_bgra.Sample(linear_samp, cosited_uv).rgb;
     float u = 0.5019608 + dot(rgb, float3(-0.1006437, -0.3385720,  0.4392157));
     float v = 0.5019608 + dot(rgb, float3( 0.4392157, -0.3989422, -0.0402735));
     return saturate(float2(u, v));
