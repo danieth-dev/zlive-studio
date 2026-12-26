@@ -2582,7 +2582,7 @@ impl StudioUiState {
                                             pos2(btn.rect.left() + 13.0, btn.rect.center().y),
                                             Vec2::splat(14.0),
                                         );
-                                        paint_platform_icon(ui.painter(), ico_r, platform);
+                                        paint_platform_icon(ui, ico_r, platform);
                                         if btn.clicked() {
                                             let dest = DestinationConfig {
                                                 id: Uuid::new_v4().to_string(),
@@ -2676,7 +2676,7 @@ impl StudioUiState {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 let (ico_r, _) =
                                     ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                                paint_platform_icon(ui.painter(), ico_r, dest.platform);
+                                paint_platform_icon(ui, ico_r, dest.platform);
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
                                     ui.horizontal(|ui| {
