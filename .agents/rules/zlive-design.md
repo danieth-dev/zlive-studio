@@ -1,0 +1,13 @@
+---
+description: ZLive Studio Obsidian Crimson UI/UX & visual verification rules for crates/zlive-app
+---
+
+# ZLive Studio — Reglas de Diseño UI/UX
+
+Al modificar cualquier parte de la interfaz de ZLive Studio (`crates/zlive-app/src/`):
+
+1. **Sistema de diseño:** Respetar estrictamente la paleta **Obsidian Crimson** en `crates/zlive-app/src/theme.rs` y la especificación en `DESIGN.md`. No introducir colores hardcodeados fuera de `theme.rs` ni saturar la interfaz de rojo (regla de escasez del rojo).
+2. **Cero duplicación:** Posición y ajuste de capa (`Ajustar`, `Rellenar`, `Centrar`, `Copiar a 9:16` en vista Doble, `X / Y / W / H`) pertenecen a la barra inferior del `Lienzo`; el `Inspector` mantiene solo 2 pestañas (`Imagen` y `Recorte`).
+3. **Español natural sin jerga:** Toda etiqueta visible debe estar en español claro (sin anglicismos ni tecnicismos crudos como `CAS Off` o `Reset Crop`; los detalles técnicos van en tooltips).
+4. **Iconos y docks:** Usar `icons::paint_icon` en vez de emojis, mantener una sola `×` por pestaña de dock y nunca borrar `%APPDATA%\ZLive\ZLive\config\studio.json` ni registrar `stream_key` en logs.
+5. **Verificación obligatoria:** Pasar `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` y verificar visualmente las capturas de `--selftest-ui` antes de entregar cambios visuales.
