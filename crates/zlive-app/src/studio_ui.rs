@@ -1999,8 +1999,20 @@ impl StudioUiState {
                                             }
                                         });
 
+                                        if let Some(fx_txt) = active_fx_summary(&ch.filters) {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(fx_txt)
+                                                        .size(9.0)
+                                                        .color(theme::ACCENT_TEXT),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+
                                         // Vertical stereo VU + vertical precision fader side-by-side
-                                        let fader_h = (strip_h - 92.0).clamp(48.0, 120.0);
+                                        let fx_extra = if ch.filters.any_enabled() { 13.0 } else { 0.0 };
+                                        let fader_h = (strip_h - 92.0 - fx_extra).clamp(44.0, 120.0);
                                         let meter = audio_engine.channel_meter(&ch.id);
                                         ui.horizontal(|ui| {
                                             ui.add_space(10.0);
@@ -2290,6 +2302,16 @@ impl StudioUiState {
                                         theme::TEXT_PRIMARY
                                     },
                                 ));
+                                if let Some(fx_txt) = active_fx_summary(&ch.filters) {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(fx_txt)
+                                                .size(10.0)
+                                                .color(theme::ACCENT_TEXT),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
 
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -5603,6 +5625,24 @@ fn draw_control_cta_with_icon_color(
         sub_col,
     );
     resp
+}
+
+fn active_fx_summary(f: &AudioFilterConfig) -> Option<String> {
+    let mut parts: Vec<&'static str> = Vec::with_capacity(3);
+    if f.gate_enabled {
+        parts.push("Puerta");
+    }
+    if f.comp_enabled {
+        parts.push("Compresor");
+    }
+    if f.duck_enabled {
+        parts.push("Ducking");
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
 }
 
 fn egui_key_to_vk(key: egui::Key) -> Option<u32> {

@@ -119,12 +119,12 @@ impl CanvasInteractionState {
             return CanvasAction { dirty };
         }
 
-        let avail = stage_body.shrink2(egui::vec2(18.0, 14.0));
+        let avail = stage_body.shrink2(egui::vec2(10.0, 8.0));
         if avail.width() >= 60.0 && avail.height() >= 60.0 {
             match config.viewport_mode {
                 ViewportMode::Dual => {
-                    let gap = 20.0;
-                    let header_h = 24.0;
+                    let gap = 14.0;
+                    let header_h = 20.0;
                     let max_h = (avail.height() - header_h).max(40.0);
                     let ar_h = CanvasKind::Horizontal.aspect_ratio();
                     let ar_v = CanvasKind::Vertical.aspect_ratio();

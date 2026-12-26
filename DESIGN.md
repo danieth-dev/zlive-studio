@@ -66,6 +66,8 @@ Todos los contrastes están validados por tests automáticos en `crates/zlive-ap
 ## 3. Arquitectura de Paneles y Ergonomía
 
 ### Reglas de `egui_dock`
+- **Tilling plano sin "carpetitas":** Todos los paneles comparten el mismo plano `BG_PANEL` dividido únicamente por líneas hairline de `1 px` (`BORDER_SUBTLE`), sin contornos de pestaña ni bordes dobles, manteniendo arrastre, redimensionado y desacoplamiento completos.
+- **Listas silenciosas sin "cajas dentro de cajas":** Las filas de `Escenas`, `Fuentes` y `Multistreams` son transparentes y sin borde en reposo; solo muestran fondo al seleccionar o en hover.
 - **Una sola `×` por pestaña:** `.show_leaf_close_all_buttons(false)` obligatorio para evitar dobles botones de cierre.
 - **Sin encabezados redundantes:** Si la pestaña del dock ya dice `Escenas`, `Fuentes` o `Multistreams`, no repetir un título grande idéntico dentro del panel; usar una mini-barra contextual con contador + botón de acción (`+ Nueva`, `+ Fuente`, `+ Añadir`).
 - **Bloqueo de diseño:** Botón `Libre / Bloqueado` en la barra superior y menú `Paneles` con `Restablecer diseño`.
