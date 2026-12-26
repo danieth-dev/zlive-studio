@@ -542,6 +542,10 @@ impl RecordMode {
     }
 }
 
+fn default_replay_buffer_secs() -> u32 {
+    30
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordEncoderConfig {
     pub mode: RecordMode,
@@ -550,6 +554,12 @@ pub struct RecordEncoderConfig {
     pub cqp: u8,
     pub output_dir: String,
     pub multi_track_audio: bool,
+    /// Rolling RAM Replay Buffer duration in seconds (`15`, `30`, `60`, `90`, `120`).
+    #[serde(default = "default_replay_buffer_secs")]
+    pub replay_buffer_secs: u32,
+    /// Automatically start the Replay Buffer whenever a live stream starts.
+    #[serde(default)]
+    pub replay_auto_on_stream: bool,
 }
 
 impl Default for RecordEncoderConfig {
@@ -564,6 +574,8 @@ impl Default for RecordEncoderConfig {
             cqp: 19,
             output_dir,
             multi_track_audio: true,
+            replay_buffer_secs: default_replay_buffer_secs(),
+            replay_auto_on_stream: false,
         }
     }
 }

@@ -501,6 +501,7 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                     events,
                     ..Default::default()
                 };
+                let replay_stats = zlive_encode::ReplayBufferStats::default();
                 let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
                     let _ = ui_state.render(
                         ui,
@@ -513,6 +514,7 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                         &[],
                         &[],
                         &rec_stats,
+                        &replay_stats,
                         &stream_stats,
                         &telem,
                     );
@@ -624,6 +626,17 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                     events: vec![],
                     ..Default::default()
                 };
+                let live_replay_stats = zlive_encode::ReplayBufferStats {
+                    active: true,
+                    target_secs: 30,
+                    buffered_secs: 30.0,
+                    ram_bytes: 84 * 1024 * 1024,
+                    saving: false,
+                    clips_saved: 1,
+                    last_clip_path: None,
+                    last_clip_summary: Some("Clip guardado · 30s · 84.2 MB".to_string()),
+                    last_error: None,
+                };
                 let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
                     let _ = ui_state.render(
                         ui,
@@ -636,6 +649,7 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                         &[],
                         &[],
                         &live_rec_stats,
+                        &live_replay_stats,
                         &live_stream_stats,
                         &live_telem,
                     );
@@ -940,6 +954,7 @@ impl ZLiveApp {
                 &self.audio_apps,
                 &self.microphones,
                 &snap.recording_stats,
+                &snap.replay_stats,
                 &snap.stream_stats,
                 &snap.telemetry,
             );
@@ -993,6 +1008,16 @@ impl ZLiveApp {
         if signals.toggle_recording {
             self.engine.send(EngineCommand::ToggleRecording {
                 config: Box::new(self.config.clone()),
+            });
+        }
+        if signals.toggle_replay_buffer {
+            self.engine.send(EngineCommand::ToggleReplayBuffer {
+                config: Box::new(self.config.clone()),
+            });
+        }
+        if signals.save_replay_clip {
+            self.engine.send(EngineCommand::SaveReplayClip {
+                output_dir: self.config.record_profile.output_dir.clone(),
             });
         }
         if signals.toggle_streaming {

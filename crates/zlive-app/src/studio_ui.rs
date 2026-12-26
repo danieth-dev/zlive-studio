@@ -11,7 +11,7 @@ use zlive_core::{
     Layer, PlatformKind, RecordMode, Scene, SourceKind, StudioConfig, TransitionKind, UndoStack,
     VideoCodec, ViewportMode,
 };
-use zlive_encode::RecordingStats;
+use zlive_encode::{RecordingStats, ReplayBufferStats};
 use zlive_stream::{
     DestinationConnectionState, ParsedRtmpUrl, PublishMetadata, RtmpClient, StreamStats,
 };
@@ -33,6 +33,8 @@ pub struct UiSignals {
     pub refresh_audio_apps: bool,
     pub refresh_audio_devices: bool,
     pub toggle_recording: bool,
+    pub toggle_replay_buffer: bool,
+    pub save_replay_clip: bool,
     pub toggle_streaming: bool,
     pub open_recordings_folder: bool,
     pub open_logs_folder: bool,
@@ -167,6 +169,7 @@ impl StudioUiState {
         audio_apps: &[AudioAppInfo],
         microphones: &[AudioDeviceInfo],
         recording_stats: &RecordingStats,
+        replay_stats: &ReplayBufferStats,
         stream_stats: &StreamStats,
         telemetry: &EngineTelemetry,
     ) -> UiSignals {
@@ -225,6 +228,7 @@ impl StudioUiState {
                     layer_sizes,
                     audio_engine,
                     recording_stats,
+                    replay_stats,
                     stream_stats,
                     telemetry,
                     signals: &mut signals,
@@ -2530,17 +2534,20 @@ impl StudioUiState {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_control_room_module(
         &mut self,
         ui: &mut egui::Ui,
         config: &mut StudioConfig,
         recording_stats: &RecordingStats,
+        replay_stats: &ReplayBufferStats,
         stream_stats: &StreamStats,
         telemetry: &EngineTelemetry,
         signals: &mut UiSignals,
     ) {
         let is_rec = recording_stats.active;
         let is_live = stream_stats.active;
+        let is_replay = replay_stats.active;
         let active_dests = config.enabled_destination_count();
 
         // Contextual mini-toolbar: NVENC badge + Carpeta button
@@ -2628,7 +2635,7 @@ impl StudioUiState {
                 };
             if draw_control_cta_with_icon_color(
                 ui,
-                vec2(half_w, 58.0),
+                vec2(half_w, 50.0),
                 stream_icon,
                 stream_icon_col,
                 &stream_title,
@@ -2670,7 +2677,7 @@ impl StudioUiState {
                 };
             if draw_control_cta_with_icon_color(
                 ui,
-                vec2(half_w, 58.0),
+                vec2(half_w, 50.0),
                 rec_icon,
                 rec_icon_col,
                 &rec_title,
@@ -2685,7 +2692,91 @@ impl StudioUiState {
             }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+
+        // Compact Replay Buffer row: toggle RAM buffer + instant Save Clip
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let ram_mb = replay_stats.ram_bytes as f64 / (1024.0 * 1024.0);
+            let target_s = config.record_profile.replay_buffer_secs.clamp(15, 120);
+            let buf_label = if is_replay {
+                format!("Búfer · {:.0}s · {:.0} MB", replay_stats.buffered_secs, ram_mb)
+            } else {
+                format!("Búfer · {target_s}s")
+            };
+            let (buf_fill, buf_stroke, buf_fg) = if is_replay {
+                (
+                    theme::OK_BG,
+                    Stroke::new(1.0, theme::OK_GREEN),
+                    theme::OK_GREEN,
+                )
+            } else {
+                (
+                    theme::BG_ELEVATED,
+                    Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    theme::TEXT_SECONDARY,
+                )
+            };
+            if ui
+                .add_sized(
+                    vec2(half_w, 28.0),
+                    egui::Button::new(theme::semibold(&buf_label, 11.0, buf_fg))
+                        .fill(buf_fill)
+                        .stroke(buf_stroke)
+                        .corner_radius(CornerRadius::same(6)),
+                )
+                .on_hover_text(if is_replay {
+                    "Detener Replay Buffer en RAM"
+                } else {
+                    "Activar Replay Buffer en RAM para guardar clips al instante"
+                })
+                .clicked()
+            {
+                signals.toggle_replay_buffer = true;
+            }
+
+            let can_clip = is_replay && replay_stats.buffered_secs >= 1.5 && !replay_stats.saving;
+            let clip_label = if replay_stats.saving {
+                "Guardando clip..."
+            } else {
+                "Guardar Clip"
+            };
+            if ui
+                .add_enabled(
+                    can_clip,
+                    egui::Button::new(theme::semibold(
+                        clip_label,
+                        11.0,
+                        if can_clip {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                    ))
+                    .min_size(vec2(half_w, 28.0))
+                    .fill(if can_clip {
+                        theme::ACCENT_SOFT
+                    } else {
+                        theme::BG_CARD
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if can_clip {
+                            theme::ACCENT
+                        } else {
+                            theme::BORDER_SUBTLE
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(6)),
+                )
+                .on_disabled_hover_text("Activa el Búfer primero para guardar clips")
+                .clicked()
+            {
+                signals.save_replay_clip = true;
+            }
+        });
+
+        ui.add_space(6.0);
 
         // Session Telemetry Strip
         egui::Frame::new()
@@ -2729,6 +2820,8 @@ impl StudioUiState {
                             format!("{:.1} MB · {} frames", mb, recording_stats.video_frames),
                             theme::OK_GREEN,
                         )
+                    } else if let Some(summary) = &replay_stats.last_clip_summary {
+                        (summary.clone(), theme::OK_GREEN)
                     } else if let Some(msg) = &self.status_banner {
                         (msg.clone(), theme::GAME_CYAN)
                     } else {
@@ -2790,12 +2883,16 @@ impl StudioUiState {
             }
         });
 
-        let active_err = recording_stats.last_error.as_deref().or_else(|| {
-            stream_stats
-                .destinations
-                .iter()
-                .find_map(|d| d.last_error.as_deref())
-        });
+        let active_err = recording_stats
+            .last_error
+            .as_deref()
+            .or(replay_stats.last_error.as_deref())
+            .or_else(|| {
+                stream_stats
+                    .destinations
+                    .iter()
+                    .find_map(|d| d.last_error.as_deref())
+            });
         if let Some(err) = active_err {
             ui.add_space(4.0);
             ui.add(
@@ -4251,23 +4348,23 @@ impl StudioUiState {
                             }
                             SettingsTab::Recording => {
                                 ui.label(theme::semibold(
-                                    "Grabación Local (fMP4 a prueba de cortes)",
+                                    "Grabación Local y Replay Buffer (Hybrid MP4)",
                                     13.5,
                                     theme::TEXT_PRIMARY,
                                 ));
-                                ui.add_space(6.0);
+                                ui.add_space(4.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .inner_margin(Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         ui.label(theme::semibold(
                                             "Modo de codificación",
                                             11.5,
                                             theme::TEXT_SECONDARY,
                                         ));
-                                        ui.add_space(4.0);
+                                        ui.add_space(3.0);
                                         changed |= ui
                                             .radio_value(
                                                 &mut config.record_profile.mode,
@@ -4285,7 +4382,7 @@ impl StudioUiState {
 
                                         if config.record_profile.mode == RecordMode::IndependentCqp
                                         {
-                                            ui.add_space(6.0);
+                                            ui.add_space(4.0);
                                             ui.horizontal(|ui| {
                                                 ui.label("Códec:");
                                                 changed |= ui
@@ -4316,12 +4413,12 @@ impl StudioUiState {
                                         }
                                     });
 
-                                ui.add_space(8.0);
+                                ui.add_space(5.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .inner_margin(Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         changed |= ui
                                             .checkbox(
@@ -4329,20 +4426,15 @@ impl StudioUiState {
                                                 "4 pistas de audio separadas (Master / Juego / Mic / Apps)",
                                             )
                                             .changed();
-                                        ui.add_space(8.0);
-                                        ui.label(theme::semibold(
-                                            "Carpeta de salida",
-                                            11.5,
-                                            theme::TEXT_SECONDARY,
-                                        ));
                                         ui.add_space(4.0);
                                         ui.horizontal(|ui| {
+                                            ui.label("Carpeta:");
                                             changed |= ui
                                                 .add(
                                                     egui::TextEdit::singleline(
                                                         &mut config.record_profile.output_dir,
                                                     )
-                                                    .desired_width(ui.available_width() - 88.0),
+                                                    .desired_width(ui.available_width() - 84.0),
                                                 )
                                                 .changed();
                                             if ui.button("Elegir...").clicked()
@@ -4354,6 +4446,51 @@ impl StudioUiState {
                                                 changed = true;
                                             }
                                         });
+                                    });
+
+                                ui.add_space(5.0);
+                                egui::Frame::new()
+                                    .fill(theme::BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(theme::semibold(
+                                                "Replay Buffer (Clips en RAM)",
+                                                11.5,
+                                                theme::TEXT_SECONDARY,
+                                            ));
+                                            let est_mb =
+                                                config.record_profile.replay_buffer_secs * 3;
+                                            ui.label(theme::mono(
+                                                format!("~{est_mb} MB RAM · subcarpeta Clips"),
+                                                10.0,
+                                                theme::TEXT_MUTED,
+                                            ));
+                                        });
+                                        ui.add_space(3.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label("Duración:");
+                                            for secs in [15u32, 30, 60, 90, 120] {
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut config
+                                                            .record_profile
+                                                            .replay_buffer_secs,
+                                                        secs,
+                                                        format!("{secs} s"),
+                                                    )
+                                                    .changed();
+                                            }
+                                        });
+                                        ui.add_space(3.0);
+                                        changed |= ui
+                                            .checkbox(
+                                                &mut config.record_profile.replay_auto_on_stream,
+                                                "Activar automáticamente al iniciar Directo",
+                                            )
+                                            .changed();
                                     });
                             }
                         }
@@ -4771,6 +4908,7 @@ struct StudioTabViewer<'a> {
     layer_sizes: &'a HashMap<String, [f32; 2]>,
     audio_engine: &'a AudioEngine,
     recording_stats: &'a RecordingStats,
+    replay_stats: &'a ReplayBufferStats,
     stream_stats: &'a StreamStats,
     telemetry: &'a EngineTelemetry,
     signals: &'a mut UiSignals,
@@ -4827,6 +4965,7 @@ impl TabViewer for StudioTabViewer<'_> {
                     ui,
                     self.config,
                     self.recording_stats,
+                    self.replay_stats,
                     self.stream_stats,
                     self.telemetry,
                     self.signals,
@@ -4965,6 +5104,7 @@ mod ui_tests {
             compositor_fps: 60.0,
             ..Default::default()
         };
+        let replay_stats = ReplayBufferStats::default();
         let mut out = ctx.run_ui(raw_input, |ui| {
             let _ = ui_state.render(
                 ui,
@@ -4977,6 +5117,7 @@ mod ui_tests {
                 &[],
                 &[],
                 rec_stats,
+                &replay_stats,
                 stream_stats,
                 &telem,
             );

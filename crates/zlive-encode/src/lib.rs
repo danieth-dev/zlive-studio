@@ -3,10 +3,12 @@ pub mod mf_fallback;
 pub mod nalu;
 pub mod nvenc;
 pub mod recorder;
+pub mod replay;
 
 pub use fmp4::Fmp4Writer;
 pub use nvenc::NvencDx11Encoder;
 pub use recorder::{RecordingStats, RecordingWriter, next_recording_path};
+pub use replay::{ReplayBufferStats, ReplayBufferWriter, next_clip_path};
 pub use zlive_core::VideoCodec;
 
 use anyhow::Result;

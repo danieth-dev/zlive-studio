@@ -79,6 +79,7 @@ pub struct AudioEngine {
     configs: Arc<RwLock<Vec<AudioChannelConfig>>>,
     meters: Arc<RwLock<HashMap<String, Arc<AtomicMeter>>>>,
     pending_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
+    pending_replay_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
     pending_stream_tap: Arc<Mutex<Option<Option<AudioStreamTap>>>>,
     join: Option<JoinHandle<()>>,
 }
@@ -89,18 +90,27 @@ impl AudioEngine {
         let configs = Arc::new(RwLock::new(initial_channels));
         let meters = Arc::new(RwLock::new(HashMap::new()));
         let pending_tap = Arc::new(Mutex::new(None));
+        let pending_replay_tap = Arc::new(Mutex::new(None));
         let pending_stream_tap = Arc::new(Mutex::new(None));
 
         let stop_bg = Arc::clone(&stop);
         let configs_bg = Arc::clone(&configs);
         let meters_bg = Arc::clone(&meters);
         let tap_bg = Arc::clone(&pending_tap);
+        let replay_tap_bg = Arc::clone(&pending_replay_tap);
         let stream_tap_bg = Arc::clone(&pending_stream_tap);
 
         let join = thread::Builder::new()
             .name("zlive-audio-mixer".to_string())
             .spawn(move || {
-                mixer_thread_loop(configs_bg, meters_bg, tap_bg, stream_tap_bg, stop_bg);
+                mixer_thread_loop(
+                    configs_bg,
+                    meters_bg,
+                    tap_bg,
+                    replay_tap_bg,
+                    stream_tap_bg,
+                    stop_bg,
+                );
             })
             .ok();
 
@@ -109,6 +119,7 @@ impl AudioEngine {
             configs,
             meters,
             pending_tap,
+            pending_replay_tap,
             pending_stream_tap,
             join,
         }
@@ -137,6 +148,18 @@ impl AudioEngine {
 
     pub fn detach_recording_tap(&self) {
         if let Ok(mut guard) = self.pending_tap.lock() {
+            *guard = Some(None);
+        }
+    }
+
+    pub fn attach_replay_tap(&self, tap: AudioRecordingTap) {
+        if let Ok(mut guard) = self.pending_replay_tap.lock() {
+            *guard = Some(Some(tap));
+        }
+    }
+
+    pub fn detach_replay_tap(&self) {
+        if let Ok(mut guard) = self.pending_replay_tap.lock() {
             *guard = Some(None);
         }
     }
@@ -251,6 +274,7 @@ fn mixer_thread_loop(
     configs: Arc<RwLock<Vec<AudioChannelConfig>>>,
     meters: Arc<RwLock<HashMap<String, Arc<AtomicMeter>>>>,
     pending_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
+    pending_replay_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
     pending_stream_tap: Arc<Mutex<Option<Option<AudioStreamTap>>>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -262,6 +286,7 @@ fn mixer_thread_loop(
 
     let mut live_channels: HashMap<String, LiveChannel> = HashMap::new();
     let mut active_tap: Option<ActiveTap> = None;
+    let mut active_replay_tap: Option<ActiveTap> = None;
     let mut active_stream_tap: Option<ActiveStreamTap> = None;
     let pacer = AudioPacer::new();
 
@@ -301,6 +326,43 @@ fn mixer_thread_loop(
                 }
                 if !encoders.is_empty() {
                     active_tap = Some(ActiveTap {
+                        encoders,
+                        tx: new_tap.tx,
+                    });
+                }
+            }
+        }
+
+        // 1a. Check replay buffer tap attach/detach requests
+        if let Ok(mut slot) = pending_replay_tap.lock()
+            && let Some(command) = slot.take()
+        {
+            if let Some(mut old_tap) = active_replay_tap.take() {
+                for enc in &mut old_tap.encoders {
+                    if let Ok(pkts) = enc.flush() {
+                        for p in pkts {
+                            let _ = old_tap.tx.try_send(p);
+                        }
+                    }
+                }
+            }
+            if let Some(new_tap) = command {
+                let count = new_tap.track_count.clamp(1, MAX_RECORD_TRACKS);
+                let mut encoders = Vec::with_capacity(count);
+                for trk in 0..count {
+                    match AacEncoder::new(trk, new_tap.bitrate_bps) {
+                        Ok(enc) => encoders.push(enc),
+                        Err(err) => {
+                            warn!(
+                                "Failed initializing replay AAC encoder for track {}: {err:#}",
+                                trk + 1
+                            );
+                            break;
+                        }
+                    }
+                }
+                if !encoders.is_empty() {
+                    active_replay_tap = Some(ActiveTap {
                         encoders,
                         tx: new_tap.tx,
                     });
@@ -408,10 +470,16 @@ fn mixer_thread_loop(
             }
         }
 
-        // 4. Soft-clip master/stem buses & encode active AAC recording + live stream taps
+        // 4. Soft-clip master/stem buses & encode active AAC recording + replay + live stream taps
+        let max_tracks = active_tap
+            .as_ref()
+            .map_or(0, |t| t.encoders.len())
+            .max(active_replay_tap.as_ref().map_or(0, |t| t.encoders.len()));
+        for bus in track_buses.iter_mut().take(max_tracks) {
+            soft_limit_in_place(bus);
+        }
         if let Some(tap) = active_tap.as_mut() {
             for (trk_idx, enc) in tap.encoders.iter_mut().enumerate() {
-                soft_limit_in_place(&mut track_buses[trk_idx]);
                 match enc.encode_f32(&track_buses[trk_idx]) {
                     Ok(pkts) => {
                         for p in pkts {
@@ -419,6 +487,18 @@ fn mixer_thread_loop(
                         }
                     }
                     Err(err) => warn!("AAC encode error on track {}: {err:#}", trk_idx + 1),
+                }
+            }
+        }
+        if let Some(rtap) = active_replay_tap.as_mut() {
+            for (trk_idx, enc) in rtap.encoders.iter_mut().enumerate() {
+                match enc.encode_f32(&track_buses[trk_idx]) {
+                    Ok(pkts) => {
+                        for p in pkts {
+                            let _ = rtap.tx.try_send(p);
+                        }
+                    }
+                    Err(err) => warn!("AAC replay encode error on track {}: {err:#}", trk_idx + 1),
                 }
             }
         }
@@ -455,6 +535,15 @@ fn mixer_thread_loop(
             if let Ok(pkts) = enc.flush() {
                 for p in pkts {
                     let _ = tap.tx.try_send(p);
+                }
+            }
+        }
+    }
+    if let Some(mut rtap) = active_replay_tap.take() {
+        for enc in &mut rtap.encoders {
+            if let Ok(pkts) = enc.flush() {
+                for p in pkts {
+                    let _ = rtap.tx.try_send(p);
                 }
             }
         }

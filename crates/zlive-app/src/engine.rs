@@ -16,8 +16,8 @@ use zlive_core::{
     SourceKind, StudioConfig, VERTICAL_HEIGHT, VERTICAL_WIDTH, VideoCodec, ViewportMode,
 };
 use zlive_encode::{
-    HardwareVideoEncoder, RateControlMode, RecordingStats, RecordingWriter, VideoEncoderConfig,
-    next_recording_path,
+    HardwareVideoEncoder, RateControlMode, RecordingStats, RecordingWriter, ReplayBufferStats,
+    ReplayBufferWriter, VideoEncoderConfig, next_clip_path, next_recording_path,
 };
 use zlive_gpu::{
     Compositor, DrawLayer, GpuContext, HighResFramePacer, Nv12Converter, Nv12Surface,
@@ -31,6 +31,7 @@ use zlive_stream::{
 pub struct EngineSnapshot {
     pub telemetry: EngineTelemetry,
     pub recording_stats: RecordingStats,
+    pub replay_stats: ReplayBufferStats,
     pub stream_stats: StreamStats,
     pub displays: Vec<DisplayInfo>,
     pub windows: Vec<WindowInfo>,
@@ -53,6 +54,13 @@ pub enum EngineCommand {
         config: Box<StudioConfig>,
     },
     StopRecording,
+    ToggleReplayBuffer {
+        config: Box<StudioConfig>,
+    },
+    StopReplayBuffer,
+    SaveReplayClip {
+        output_dir: String,
+    },
     ToggleStreaming {
         config: Box<StudioConfig>,
     },
@@ -90,6 +98,7 @@ impl VideoEngineHandle {
                 ..Default::default()
             },
             recording_stats: RecordingStats::default(),
+            replay_stats: ReplayBufferStats::default(),
             stream_stats: StreamStats::default(),
             displays: enumerate_displays(),
             windows: enumerate_windows(),
@@ -154,10 +163,27 @@ impl Drop for VideoEngineHandle {
         self.stop.store(true, Ordering::Relaxed);
         let _ = self.cmd_tx.send(EngineCommand::StopStreaming);
         let _ = self.cmd_tx.send(EngineCommand::StopRecording);
+        let _ = self.cmd_tx.send(EngineCommand::StopReplayBuffer);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
     }
+}
+
+enum ReplayVideoSource {
+    Dedicated(HardwareVideoEncoder),
+    /// Reuses encoded packets from `ActiveRecording` (zero extra NVENC session).
+    SharedFromRecording,
+}
+
+struct ActiveReplayBuffer {
+    video_source: ReplayVideoSource,
+    writer: ReplayBufferWriter,
+    fps: u32,
+    frame_index: u64,
+    gop_frames: u64,
+    force_idr_next: bool,
+    fallback_enc_cfg: VideoEncoderConfig,
 }
 
 enum RecordingVideoSource {
@@ -229,6 +255,7 @@ fn engine_thread_loop(
     let mut captures = CaptureManager::new();
     let pacer = HighResFramePacer::new().ok();
     let mut recording: Option<ActiveRecording> = None;
+    let mut replay: Option<ActiveReplayBuffer> = None;
     let mut streaming: Option<ActiveStreaming> = None;
 
     let mut nv12_h_index = 0usize;
@@ -289,6 +316,7 @@ fn engine_thread_loop(
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
                         drop(rec);
+                        promote_replay_if_shared(&gpu, replay.as_mut());
                         prev_rec_bytes = 0;
                         last_record_kbps = 0;
                         status_banner = Some(format!("Guardado: {fname}"));
@@ -304,6 +332,7 @@ fn engine_thread_loop(
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
                         drop(rec);
+                        promote_replay_if_shared(&gpu, replay.as_mut());
                         prev_rec_bytes = 0;
                         last_record_kbps = 0;
                         status_banner = Some(format!("Guardado: {fname}"));
@@ -317,6 +346,45 @@ fn engine_thread_loop(
                             Err(err) => {
                                 error!("Could not start recording: {err:#}");
                                 status_banner = Some(format!("Error al grabar: {err}"));
+                            }
+                        }
+                    }
+                }
+                EngineCommand::StopReplayBuffer => {
+                    if let Some(rb) = replay.take() {
+                        audio_engine.detach_replay_tap();
+                        drop(rb);
+                        status_banner = Some("Replay Buffer detenido.".to_string());
+                    }
+                }
+                EngineCommand::ToggleReplayBuffer { config } => {
+                    if let Some(rb) = replay.take() {
+                        audio_engine.detach_replay_tap();
+                        drop(rb);
+                        status_banner = Some("Replay Buffer detenido.".to_string());
+                    } else {
+                        match start_replay_buffer(&gpu, &audio_engine, &config, recording.as_mut())
+                        {
+                            Ok((rb, msg)) => {
+                                status_banner = Some(msg);
+                                replay = Some(rb);
+                            }
+                            Err(err) => {
+                                error!("Could not start Replay Buffer: {err:#}");
+                                status_banner = Some(format!("Error Búfer: {err}"));
+                            }
+                        }
+                    }
+                }
+                EngineCommand::SaveReplayClip { output_dir } => {
+                    if let Some(rb) = replay.as_ref() {
+                        let clip_path = next_clip_path(&output_dir);
+                        match rb.writer.save_clip(clip_path) {
+                            Ok(()) => {
+                                status_banner = Some("Guardando clip...".to_string());
+                            }
+                            Err(err) => {
+                                status_banner = Some(format!("Error al guardar clip: {err}"));
                             }
                         }
                     }
@@ -336,6 +404,19 @@ fn engine_thread_loop(
                             Ok((st, msg)) => {
                                 status_banner = Some(msg);
                                 streaming = Some(st);
+                                if config.record_profile.replay_auto_on_stream && replay.is_none() {
+                                    match start_replay_buffer(
+                                        &gpu,
+                                        &audio_engine,
+                                        &config,
+                                        recording.as_mut(),
+                                    ) {
+                                        Ok((rb, _)) => replay = Some(rb),
+                                        Err(err) => {
+                                            warn!("Auto-start Replay Buffer failed: {err:#}");
+                                        }
+                                    }
+                                }
                             }
                             Err(err) => {
                                 error!("Could not start streaming: {err:#}");
@@ -356,6 +437,7 @@ fn engine_thread_loop(
         composite_scene(&gpu, &mut compositor, &captures, &layers, render_vertical);
 
         let need_h_nv12 = recording.is_some()
+            || replay.is_some()
             || streaming.as_ref().is_some_and(|s| s.enc_h.is_some());
 
         let h_surface = if need_h_nv12 {
@@ -440,6 +522,11 @@ fn engine_thread_loop(
         }
 
         // 2b. Recording Encoding (True CFR 60.000 fps Dedicated CQP or Shared Eco bitstream)
+        let mut shared_rec_pkts: Vec<zlive_encode::EncodedVideoPacket> = Vec::new();
+        let replay_shares_rec = matches!(
+            replay.as_ref().map(|r| &r.video_source),
+            Some(ReplayVideoSource::SharedFromRecording)
+        );
         if let Some(rec) = recording.as_mut() {
             match &mut rec.video_source {
                 RecordingVideoSource::SharedFromStream => {
@@ -451,6 +538,9 @@ fn engine_thread_loop(
                         pkt.pts_100ns = rec_dts.saturating_add(cts);
                         pkt.duration_100ns = rec_dur;
                         rec.frame_index += 1;
+                        if replay_shares_rec {
+                            shared_rec_pkts.push(pkt.clone());
+                        }
                         if !rec.writer.try_send_video(pkt) {
                             dropped_recording_total += 1;
                             if let Some(st) = streaming.as_mut()
@@ -479,6 +569,9 @@ fn engine_thread_loop(
                             Ok(pkts) => {
                                 rec.frame_index += 1;
                                 for pkt in pkts {
+                                    if replay_shares_rec {
+                                        shared_rec_pkts.push(pkt.clone());
+                                    }
                                     if !rec.writer.try_send_video(pkt) {
                                         dropped_recording_total += 1;
                                         rec.force_idr_next = true;
@@ -496,6 +589,45 @@ fn engine_thread_loop(
             }
         }
 
+        // 2c. RAM Replay Buffer (either shares Recording packets with 0 extra NVENC or runs Dedicated CQP)
+        if let Some(rb) = replay.as_mut() {
+            match &mut rb.video_source {
+                ReplayVideoSource::SharedFromRecording => {
+                    for pkt in shared_rec_pkts {
+                        let _ = rb.writer.try_send_video(pkt);
+                    }
+                }
+                ReplayVideoSource::Dedicated(encoder) => {
+                    if let Some(surf_h) = h_surface {
+                        let (pts_100ns, duration_100ns) =
+                            ActiveRecording::cfr_pts_and_dur(rb.fps, rb.frame_index);
+                        let force_idr =
+                            rb.force_idr_next || (rb.frame_index % rb.gop_frames == 0);
+                        rb.force_idr_next = false;
+
+                        match encoder.encode_nv12_surface(
+                            &gpu,
+                            surf_h,
+                            pts_100ns,
+                            duration_100ns,
+                            force_idr,
+                        ) {
+                            Ok(pkts) => {
+                                rb.frame_index += 1;
+                                for pkt in pkts {
+                                    let _ = rb.writer.try_send_video(pkt);
+                                }
+                            }
+                            Err(err) => {
+                                warn!("NVENC replay buffer encode error: {err:#}");
+                                rb.force_idr_next = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         gpu_ms_accum += work_start.elapsed().as_secs_f32() * 1000.0;
         frames_in_window += 1;
 
@@ -505,6 +637,10 @@ fn engine_thread_loop(
         if window_ready || status_banner.is_some() || sizes_dirty {
             sizes_dirty = false;
             let rec_stats = recording
+                .as_ref()
+                .map(|r| r.writer.stats())
+                .unwrap_or_default();
+            let replay_stats = replay
                 .as_ref()
                 .map(|r| r.writer.stats())
                 .unwrap_or_default();
@@ -540,6 +676,9 @@ fn engine_thread_loop(
             let active_sessions = u32::from(matches!(
                 recording.as_ref().map(|r| &r.video_source),
                 Some(RecordingVideoSource::Dedicated(_))
+            )) + u32::from(matches!(
+                replay.as_ref().map(|r| &r.video_source),
+                Some(ReplayVideoSource::Dedicated(_))
             )) + streaming.as_ref().map_or(0, |s| {
                 u32::from(s.enc_h.is_some()) + u32::from(s.enc_v.is_some())
             });
@@ -561,6 +700,7 @@ fn engine_thread_loop(
                 g.telemetry.stream_kbps = stream_stats.total_kbps;
                 g.telemetry.record_kbps = last_record_kbps;
                 g.recording_stats = rec_stats;
+                g.replay_stats = replay_stats;
                 g.stream_stats = stream_stats;
                 g.displays = captures.displays().to_vec();
                 g.windows = captures.windows().to_vec();
@@ -572,7 +712,7 @@ fn engine_thread_loop(
         }
 
         // 4. Precision High-Res Waitable Timer pacing locked to exact target FPS phase grid
-        let active_pipeline = recording.is_some() || streaming.is_some();
+        let active_pipeline = recording.is_some() || replay.is_some() || streaming.is_some();
         let period = frame_period(target_fps, active_pipeline, game_mode);
         next_tick += period;
         let now = Instant::now();
@@ -881,6 +1021,100 @@ fn start_recording(
         fallback_enc_cfg: enc_cfg,
     };
     Ok((rec, format!("{backend} -> grabando...")))
+}
+
+fn start_replay_buffer(
+    gpu: &GpuContext,
+    audio_engine: &AudioEngine,
+    config: &StudioConfig,
+    recording: Option<&mut ActiveRecording>,
+) -> anyhow::Result<(ActiveReplayBuffer, String)> {
+    let fps = config.stream_profile.fps.clamp(30, 120);
+    let target_secs = config.record_profile.replay_buffer_secs.clamp(15, 120);
+    let keyframe_secs = 2u32;
+    let requested_codec = config.record_profile.codec;
+    let enc_cfg = VideoEncoderConfig {
+        width: HORIZONTAL_WIDTH,
+        height: HORIZONTAL_HEIGHT,
+        fps,
+        keyframe_interval_secs: keyframe_secs,
+        codec: requested_codec,
+        rate_control: RateControlMode::Cqp {
+            qp: config.record_profile.cqp,
+        },
+    };
+    let track_count = if config.record_profile.multi_track_audio {
+        MAX_RECORD_TRACKS
+    } else {
+        1
+    };
+
+    // Share NVENC packets with an active recording when available (0 extra NVENC session).
+    let (video_source, actual_codec, msg) = if let Some(rec) = recording {
+        rec.force_idr_next = true;
+        let rec_codec = rec.fallback_enc_cfg.codec;
+        (
+            ReplayVideoSource::SharedFromRecording,
+            rec_codec,
+            format!("Búfer activo ({target_secs}s · compartido con grabación)"),
+        )
+    } else {
+        let encoder = HardwareVideoEncoder::new(gpu, &enc_cfg)?;
+        let actual_codec = match &encoder {
+            HardwareVideoEncoder::Nvenc(_) => requested_codec,
+            HardwareVideoEncoder::MediaFoundation(_) => VideoCodec::H264,
+        };
+        let backend = encoder.backend_name();
+        (
+            ReplayVideoSource::Dedicated(encoder),
+            actual_codec,
+            format!("Búfer activo ({target_secs}s · {backend})"),
+        )
+    };
+
+    let (writer, audio_tx) = ReplayBufferWriter::start(
+        target_secs,
+        actual_codec,
+        enc_cfg.width,
+        enc_cfg.height,
+        track_count,
+    )?;
+
+    audio_engine.attach_replay_tap(AudioRecordingTap {
+        track_count,
+        bitrate_bps: 192_000,
+        tx: audio_tx,
+    });
+
+    let gop_frames = (fps as u64 * keyframe_secs as u64).max(1);
+    let rb = ActiveReplayBuffer {
+        video_source,
+        writer,
+        fps,
+        frame_index: 0,
+        gop_frames,
+        force_idr_next: true,
+        fallback_enc_cfg: enc_cfg,
+    };
+    Ok((rb, msg))
+}
+
+fn promote_replay_if_shared(gpu: &GpuContext, replay: Option<&mut ActiveReplayBuffer>) {
+    let Some(rb) = replay else {
+        return;
+    };
+    if matches!(rb.video_source, ReplayVideoSource::SharedFromRecording) {
+        match HardwareVideoEncoder::new(gpu, &rb.fallback_enc_cfg) {
+            Ok(enc) => {
+                rb.video_source = ReplayVideoSource::Dedicated(enc);
+                rb.force_idr_next = true;
+                info!("Promoted Replay Buffer to dedicated encoder after recording stopped");
+            }
+            Err(err) => {
+                warn!("Could not promote Replay Buffer encoder: {err:#}");
+            }
+        }
+    }
 }
 
 pub fn composite_scene(
