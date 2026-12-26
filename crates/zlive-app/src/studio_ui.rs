@@ -758,6 +758,9 @@ impl StudioUiState {
                     if telemetry.dropped_frames > 0 {
                         telem.push_str(&format!(" | {} drop", telemetry.dropped_frames));
                     }
+                    if ui.available_width() > 260.0 {
+                        telem.push_str(" | 48 kHz");
+                    }
                     if ui.available_width() > 110.0 {
                         telem.push_str(&format!(" | {}", short_gpu_name(&telemetry.gpu_name)));
                     }
@@ -818,12 +821,16 @@ impl StudioUiState {
                                             .size(11.0)
                                             .color(theme::TEXT_MUTED),
                                     );
+                                    let vista = match config.viewport_mode {
+                                        ViewportMode::Dual => "Doble",
+                                        ViewportMode::HorizontalOnly => "16:9",
+                                        ViewportMode::VerticalOnly => "9:16",
+                                    };
                                     ui.label(theme::mono(
                                         format!(
-                                            "{:.1} fps · {:.2} ms GPU · {:.0} MB RAM",
+                                            "{:.1} fps · {:.2} ms · 48 kHz · Vista {vista}",
                                             telemetry.compositor_fps,
                                             telemetry.gpu_frame_ms,
-                                            telemetry.process_ram_mb
                                         ),
                                         10.5,
                                         theme::TEXT_PRIMARY,
@@ -3130,43 +3137,6 @@ impl StudioUiState {
                     .on_hover_text(&status_text);
                 });
             });
-
-        ui.add_space(5.0);
-
-        // Quick-Status 3-Chip Deck (fills full width evenly flush with telemetry strip above)
-        let gap = 6.0;
-        let total_w = ui.available_width();
-        let chip_w = ((total_w - gap * 2.0) / 3.0).max(52.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            let vista = match config.viewport_mode {
-                ViewportMode::Dual => "Doble",
-                ViewportMode::HorizontalOnly => "16:9",
-                ViewportMode::VerticalOnly => "9:16",
-            };
-            for (k, v) in [
-                ("FPS", format!("{}", config.stream_profile.fps)),
-                ("AUDIO", "48 kHz".to_string()),
-                ("VISTA", vista.to_string()),
-            ] {
-                let (chip_r, _) = ui.allocate_exact_size(vec2(chip_w, 36.0), Sense::hover());
-                ui.painter().rect(
-                    chip_r,
-                    CornerRadius::same(5),
-                    theme::BG_ELEVATED,
-                    Stroke::new(1.0, theme::BORDER_SUBTLE),
-                    StrokeKind::Inside,
-                );
-                let inner = chip_r.shrink2(vec2(8.0, 4.0));
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(RichText::new(k).size(9.0).color(theme::TEXT_MUTED));
-                        ui.label(theme::mono(v, 10.5, theme::TEXT_PRIMARY));
-                    });
-                });
-            }
-        });
 
         let active_err = recording_stats
             .last_error
