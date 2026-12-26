@@ -292,12 +292,12 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                 .unwrap_or(0);
             let raw = std::fs::read(&recorded_path)?;
             assert!(
-                raw.windows(4).any(|w| w == b"mfra"),
-                "MP4 must contain mfra seek box"
+                raw.windows(4).any(|w| w == b"stss"),
+                "Hybrid MP4 must contain standard stss keyframe seek table on clean finish"
             );
             assert!(
-                raw.windows(4).any(|w| w == b"mehd"),
-                "MP4 must contain mehd header"
+                raw.windows(4).any(|w| w == b"co64"),
+                "Hybrid MP4 must contain 64-bit co64 chunk offset table"
             );
             assert!(
                 raw.windows(4).any(|w| w == b"colr"),
@@ -308,7 +308,7 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                 "expected 0 dropped frames during recording"
             );
             println!(
-                "Real VideoEngineHandle 4.5s True-CFR recording -> {} ({file_bytes} bytes, ~{frames_written} video frames, mfra=true, colr=true, fps={:.1}, gpu={:.2}ms, drop={})",
+                "Real VideoEngineHandle 4.5s Hybrid MP4 True-CFR recording -> {} ({file_bytes} bytes, ~{frames_written} video frames, stss=true, co64=true, colr=true, fps={:.1}, gpu={:.2}ms, drop={})",
                 recorded_path.display(),
                 snap_mid.telemetry.compositor_fps,
                 snap_mid.telemetry.gpu_frame_ms,
