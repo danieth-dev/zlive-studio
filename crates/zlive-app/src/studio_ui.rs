@@ -5502,16 +5502,6 @@ fn show_studio_modal(
         )
         .show(ctx, |ui| {
             ui.set_width(width);
-            // Crisp 2px crimson accent bar inset neatly inside the rounded modal top edge
-            let outer = ui.max_rect();
-            ui.painter().rect_filled(
-                Rect::from_min_max(
-                    pos2(outer.left() - 8.0, outer.top() - 14.0),
-                    pos2(outer.right() + 8.0, outer.top() - 11.5),
-                ),
-                CornerRadius::same(2),
-                theme::ACCENT,
-            );
 
             ui.horizontal(|ui| {
                 ui.label(theme::semibold(title, 14.5, theme::TEXT_PRIMARY));
