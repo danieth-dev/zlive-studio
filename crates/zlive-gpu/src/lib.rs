@@ -6,6 +6,9 @@ pub mod platform;
 
 pub use compositor::{Compositor, DrawLayer};
 pub use device::{GpuAdapterInfo, GpuContext, HighResFramePacer, enumerate_adapters, query_process_ram_mb};
-pub use egui_painter::{EguiD3D11Painter, SwapChainPresenter, TEXTURE_ID_HORIZONTAL, TEXTURE_ID_VERTICAL};
+pub use egui_painter::{
+    EguiD3D11Painter, OffscreenRenderTarget, SwapChainPresenter, TEXTURE_ID_HORIZONTAL,
+    TEXTURE_ID_VERTICAL,
+};
 pub use nv12::{Nv12Converter, Nv12Surface};
 pub use platform::{SingleInstanceGuard, attach_parent_console};

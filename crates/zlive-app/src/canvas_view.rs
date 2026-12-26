@@ -397,7 +397,7 @@ impl CanvasInteractionState {
         );
 
         let response = ui.interact(
-            rect,
+            rect.expand(10.0),
             ui.scope_id().with(("canvas_viewport", canvas)),
             Sense::click_and_drag(),
         );
@@ -447,7 +447,12 @@ impl CanvasInteractionState {
             || response.clicked_by(egui::PointerButton::Primary)
         {
             *active_canvas = canvas;
-            if let Some(pointer) = response.interact_pointer_pos() {
+            // Use the pointer's press origin so fast drags (>9 px on the first move frame)
+            // still grab the exact resize handle the user clicked on!
+            let press_pos = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos());
+            if let Some(pointer) = press_pos {
                 let mut started_handle = None;
                 if let (Some(sel_id), Some((srect, locked))) =
                     (selected_layer_id.as_ref(), selected_rect_screen)

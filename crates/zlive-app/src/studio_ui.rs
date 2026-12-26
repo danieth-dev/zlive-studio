@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::mpsc;
 
 use egui::{Color32, CornerRadius, Margin, Rect, RichText, Stroke, Vec2};
+use egui_dock::{DockArea, DockState, TabViewer};
 use uuid::Uuid;
 use zlive_audio::{AudioAppInfo, AudioDeviceInfo, AudioEngine};
 use zlive_capture::{DisplayInfo, WindowInfo, probe_image_dimensions};
@@ -16,6 +17,10 @@ use zlive_stream::{
 };
 
 use crate::canvas_view::CanvasInteractionState;
+use crate::dock::{
+    StudioPane, default_dock_state, is_pane_open, load_dock_state, obsidian_dock_style,
+    toggle_pane,
+};
 use crate::theme;
 
 #[derive(Default)]
@@ -51,8 +56,8 @@ pub enum InspectorTab {
 pub struct StudioUiState {
     pub active_canvas: CanvasKind,
     pub selected_layer_id: Option<String>,
-    pub show_left_rail: bool,
-    pub show_inspector: bool,
+    pub dock_state: DockState<StudioPane>,
+    pub last_pane_rects: HashMap<StudioPane, Rect>,
     pub inspector_tab: InspectorTab,
     pub show_settings: bool,
     pub show_add_source_modal: bool,
@@ -69,6 +74,7 @@ pub struct StudioUiState {
     renaming_layer_id: Option<String>,
     rename_buffer: String,
     rename_needs_focus: bool,
+    dock_layout_dirty: bool,
 }
 
 impl Default for StudioUiState {
@@ -76,8 +82,8 @@ impl Default for StudioUiState {
         Self {
             active_canvas: CanvasKind::Horizontal,
             selected_layer_id: None,
-            show_left_rail: true,
-            show_inspector: true,
+            dock_state: default_dock_state(),
+            last_pane_rects: HashMap::new(),
             inspector_tab: InspectorTab::Transform,
             show_settings: false,
             show_add_source_modal: false,
@@ -94,11 +100,24 @@ impl Default for StudioUiState {
             renaming_layer_id: None,
             rename_buffer: String::new(),
             rename_needs_focus: false,
+            dock_layout_dirty: false,
         }
     }
 }
 
 impl StudioUiState {
+    pub fn from_config(config: &StudioConfig) -> Self {
+        Self {
+            dock_state: load_dock_state(config),
+            ..Self::default()
+        }
+    }
+
+    pub fn reset_dock_layout(&mut self) {
+        self.dock_state = default_dock_state();
+        self.dock_layout_dirty = true;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -146,76 +165,60 @@ impl StudioUiState {
                 );
             });
 
-        // 2. Bottom Console Dock (3 Spacious Modules: Audio Mixer 48% + Destinations 25% + Control Room 27%)
-        egui::Panel::bottom("zlive_bottom_dock")
-            .exact_size(204.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::BG_PANEL)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                    .inner_margin(Margin::symmetric(10, 8)),
-            )
-            .show(ui, |ui| {
-                self.draw_bottom_dock(
-                    ui,
-                    config,
-                    audio_engine,
-                    recording_stats,
-                    stream_stats,
-                    telemetry,
-                    &mut signals,
-                );
-            });
-
-        // 3. Collapsible Left Rail (Scenes + Layers/Sources unified)
-        if self.show_left_rail {
-            egui::Panel::left("zlive_left_rail")
-                .exact_size(258.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::BG_PANEL)
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                        .inner_margin(Margin::symmetric(10, 10)),
-                )
-                .show(ui, |ui| {
-                    self.draw_left_rail(ui, config, history, &mut signals);
-                });
-        }
-
-        // 4. Collapsible Right Tabbed Inspector (when a layer is selected)
-        if self.show_inspector && self.selected_layer_id.is_some() {
-            egui::Panel::right("zlive_layer_inspector")
-                .exact_size(268.0)
-                .frame(
-                    egui::Frame::new()
-                        .fill(theme::BG_PANEL)
-                        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                        .inner_margin(Margin::symmetric(12, 10)),
-                )
-                .show(ui, |ui| {
-                    ui.spacing_mut().slider_width = 110.0;
-                    self.draw_layer_inspector(ui, config, history, layer_sizes, &mut signals);
-                });
-        } else if self.inspector_dragging {
+        // 2. OBS-Style Dockable, Resizable, Movable & Floatable Workspace
+        self.last_pane_rects.clear();
+        let inspector_visible = is_pane_open(&self.dock_state, StudioPane::Inspector);
+        if !inspector_visible && self.inspector_dragging {
             history.commit_transaction(config);
             self.inspector_dragging = false;
         }
 
-        // 5. Center Zero-Copy Dual Viewport Stage
+        let dock_style = obsidian_dock_style(ui.style());
+        let pointer_released = ui.input(|i| i.pointer.any_released());
+        let mut dock_state =
+            std::mem::replace(&mut self.dock_state, DockState::new(vec![]));
+
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG_CANVAS))
             .show(ui, |ui| {
-                let res = self.canvas_interaction.show_viewport(
-                    ui,
+                let dock_bounds = ui.max_rect();
+                let mut viewer = StudioTabViewer {
+                    state: self,
                     config,
                     history,
-                    &mut self.active_canvas,
-                    &mut self.selected_layer_id,
                     layer_sizes,
+                    audio_engine,
+                    recording_stats,
+                    stream_stats,
+                    telemetry,
+                    signals: &mut signals,
                     modal_open,
-                );
-                signals.config_dirty |= res.dirty;
+                };
+                DockArea::new(&mut dock_state)
+                    .id(egui::Id::unique("zlive_studio_dock"))
+                    .style(dock_style)
+                    .draggable_tabs(!viewer.config.dock_locked)
+                    .draggable_separator_junctions(!viewer.config.dock_locked)
+                    .show_close_buttons(!viewer.config.dock_locked)
+                    .show_leaf_collapse_buttons(false)
+                    .show_leaf_close_all_buttons(!viewer.config.dock_locked)
+                    .tab_context_menus(!viewer.config.dock_locked)
+                    .window_bounds(dock_bounds)
+                    .show_inside(ui, &mut viewer);
             });
+
+        self.dock_state = dock_state;
+
+        // Persist dock layout on menu actions or after releasing any drag/resize gesture.
+        if (self.dock_layout_dirty || pointer_released)
+            && let Ok(serialized) = serde_json::to_value(&self.dock_state)
+        {
+            self.dock_layout_dirty = false;
+            if config.dock_layout.as_ref() != Some(&serialized) {
+                config.dock_layout = Some(serialized);
+                signals.config_dirty = true;
+            }
+        }
 
         // 6. Native egui::Modal overlays (backdrop stays strictly BEHIND modal card)
         if self.show_add_source_modal {
@@ -316,26 +319,42 @@ impl StudioUiState {
         signals: &mut UiSignals,
     ) {
         ui.horizontal_centered(|ui| {
-            // Left: Rail toggle + Active Scene Pill
-            let rail_btn = egui::Button::new(RichText::new("☰ Panel").size(12.0).color(
-                if self.show_left_rail {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_SECONDARY
+            // Left: OBS-style Paneles menu + Active Scene Pill
+            ui.menu_button(
+                RichText::new("☰ Paneles").size(12.0).color(theme::TEXT_PRIMARY),
+                |ui| {
+                    ui.set_min_width(210.0);
+                    ui.label(
+                        RichText::new("Paneles acoplables")
+                            .size(11.0)
+                            .strong()
+                            .color(theme::TEXT_MUTED),
+                    );
+                    for pane in StudioPane::ALL_DOCKS {
+                        let mut open = is_pane_open(&self.dock_state, pane);
+                        if ui.checkbox(&mut open, pane.title()).changed() {
+                            toggle_pane(&mut self.dock_state, pane);
+                            self.dock_layout_dirty = true;
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut config.dock_locked, "Bloquear paneles")
+                        .on_hover_text(
+                            "Impide mover, desacoplar o cerrar paneles accidentalmente durante el directo",
+                        )
+                        .changed()
+                    {
+                        signals.config_dirty = true;
+                    }
+                    if ui.button("Restablecer diseño").clicked() {
+                        self.reset_dock_layout();
+                        config.dock_locked = false;
+                        signals.config_dirty = true;
+                        ui.close();
+                    }
                 },
-            ))
-            .fill(if self.show_left_rail {
-                theme::BG_ELEVATED
-            } else {
-                theme::BG_CANVAS
-            });
-            if ui
-                .add(rail_btn)
-                .on_hover_text("Mostrar u ocultar el panel de Escenas y Capas")
-                .clicked()
-            {
-                self.show_left_rail = !self.show_left_rail;
-            }
+            );
 
             let scene_name = config
                 .active_scene()
@@ -507,33 +526,42 @@ impl StudioUiState {
                     });
             }
 
-            // Right: Hardware Telemetry Health Pill + Undo/Redo + Inspector + Ajustes
+            // Right: Hardware Telemetry Health Pill + Undo/Redo + Lock + Ajustes
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Ajustes").clicked() {
                     self.show_settings = true;
                     signals.refresh_audio_devices = true;
                 }
 
+                let lock_label = if config.dock_locked { "Fijo" } else { "Libre" };
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("Inspector").size(12.0))
-                            .fill(if self.show_inspector {
-                                theme::ACCENT_SOFT
+                        egui::Button::new(RichText::new(lock_label).size(11.5).color(
+                            if config.dock_locked {
+                                theme::WARN_AMBER
                             } else {
-                                theme::BG_ELEVATED
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if self.show_inspector {
-                                    theme::ACCENT
-                                } else {
-                                    theme::BORDER_SUBTLE
-                                },
-                            )),
+                                theme::TEXT_SECONDARY
+                            },
+                        ))
+                        .fill(if config.dock_locked {
+                            Color32::from_rgb(56, 40, 14)
+                        } else {
+                            theme::BG_ELEVATED
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if config.dock_locked {
+                                theme::WARN_AMBER
+                            } else {
+                                theme::BORDER_SUBTLE
+                            },
+                        )),
                     )
+                    .on_hover_text("Bloquear o desbloquear el movimiento/redimensionamiento de paneles")
                     .clicked()
                 {
-                    self.show_inspector = !self.show_inspector;
+                    config.dock_locked = !config.dock_locked;
+                    signals.config_dirty = true;
                 }
 
                 if ui
@@ -612,16 +640,15 @@ impl StudioUiState {
         });
     }
 
-    fn draw_left_rail(
+    fn draw_scenes_pane(
         &mut self,
         ui: &mut egui::Ui,
         config: &mut StudioConfig,
         history: &mut UndoStack<StudioConfig>,
         signals: &mut UiSignals,
     ) {
-        // 1. SCENES SECTION
         ui.horizontal(|ui| {
-            ui.label(RichText::new("ESCENAS").size(11.0).strong().color(theme::TEXT_MUTED));
+            ui.label(RichText::new("ESCENAS").size(10.5).strong().color(theme::TEXT_MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("+").on_hover_text("Nueva escena").clicked() {
                     history.push_snapshot(config.clone());
@@ -660,10 +687,11 @@ impl StudioUiState {
         let mut delete_scene_id: Option<String> = None;
         let mut commit_scene_rename: Option<(String, String)> = None;
         let mut cancel_scene_rename = false;
+        let scroll_h = (ui.available_height() - 28.0).max(40.0);
 
         egui::ScrollArea::vertical()
-            .id_salt("rail_scenes_scroll")
-            .max_height(140.0)
+            .id_salt("dock_scenes_scroll")
+            .max_height(scroll_h)
             .show(ui, |ui| {
                 for scene in &config.scenes {
                     let is_active = scene.id == config.active_scene_id;
@@ -697,17 +725,21 @@ impl StudioUiState {
                             return;
                         }
 
-                        let extra = if is_active { 24.0 } else { 0.0 }
-                            + if scenes_len > 1 { 24.0 } else { 0.0 };
-                        let btn_w = (ui.available_width() - extra - 4.0).max(70.0);
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.spacing_mut().button_padding = Vec2::new(4.0, 2.0);
+                        let micro_w = 18.0;
+                        let micro_sz = Vec2::new(micro_w, 22.0);
+                        let extra = if is_active { 20.0 } else { 0.0 }
+                            + if scenes_len > 1 { 20.0 } else { 0.0 };
+                        let btn_w = (ui.available_width() - extra - 6.0).max(60.0);
                         let label_text = format!(
-                            "{}  {}  ({} cap.)",
+                            "{} {} ({})",
                             if is_active { "●" } else { "○" },
                             truncate(&scene.name, 14),
                             scene.layers.len()
                         );
                         let btn = egui::Button::new(
-                            RichText::new(label_text).size(12.0).color(if is_active {
+                            RichText::new(label_text).size(11.5).color(if is_active {
                                 theme::TEXT_PRIMARY
                             } else {
                                 theme::TEXT_SECONDARY
@@ -723,24 +755,33 @@ impl StudioUiState {
                         } else {
                             Stroke::NONE
                         })
-                        .min_size(Vec2::new(btn_w, 27.0));
+                        .min_size(Vec2::new(btn_w, 24.0));
 
                         if ui.add(btn).clicked() && !is_active {
                             switch_to = Some(scene.id.clone());
                         }
-                        if is_active
-                            && ui.small_button("✎").on_hover_text("Renombrar escena").clicked()
-                        {
-                            self.renaming_scene_id = Some(scene.id.clone());
-                            self.renaming_layer_id = None;
-                            self.rename_buffer = scene.name.clone();
-                            self.rename_needs_focus = true;
-                        }
-                        if scenes_len > 1
-                            && ui.small_button("×").on_hover_text("Eliminar escena").clicked()
-                        {
-                            delete_scene_id = Some(scene.id.clone());
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if scenes_len > 1
+                                && ui
+                                    .add_sized(micro_sz, egui::Button::new("×"))
+                                    .on_hover_text("Eliminar escena")
+                                    .clicked()
+                            {
+                                delete_scene_id = Some(scene.id.clone());
+                            }
+                            if is_active
+                                && ui
+                                    .add_sized(micro_sz, egui::Button::new("✎"))
+                                    .on_hover_text("Renombrar escena")
+                                    .clicked()
+                            {
+                                self.renaming_scene_id = Some(scene.id.clone());
+                                self.renaming_layer_id = None;
+                                self.rename_buffer = scene.name.clone();
+                                self.rename_needs_focus = true;
+                            }
+                        });
                     });
                 }
             });
@@ -781,15 +822,43 @@ impl StudioUiState {
             signals.config_dirty = true;
         }
 
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(4.0);
+        // Transition footer pinned at bottom of Scenes pane
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Transición").size(11.0).color(theme::TEXT_MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let is_fade = config.transition == TransitionKind::Fade;
+                    if ui
+                        .small_button(if is_fade {
+                            format!("Fade · {}ms", config.transition_ms)
+                        } else {
+                            "Corte directo".to_string()
+                        })
+                        .clicked()
+                    {
+                        config.transition = if is_fade {
+                            TransitionKind::Cut
+                        } else {
+                            TransitionKind::Fade
+                        };
+                        signals.config_dirty = true;
+                    }
+                });
+            });
+        });
+    }
 
-        // 2. LAYERS / SOURCES SECTION
+    fn draw_sources_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &mut StudioConfig,
+        history: &mut UndoStack<StudioConfig>,
+        signals: &mut UiSignals,
+    ) {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("CAPAS / FUENTES")
-                    .size(11.0)
+                    .size(10.5)
                     .strong()
                     .color(theme::TEXT_MUTED),
             );
@@ -821,8 +890,7 @@ impl StudioUiState {
         let mut cancel_layer_rename = false;
 
         egui::ScrollArea::vertical()
-            .id_salt("rail_sources_scroll")
-            .max_height((ui.available_height() - 34.0).max(60.0))
+            .id_salt("dock_sources_scroll")
             .show(ui, |ui| {
                 let Some(scene) = config.active_scene_mut() else {
                     return;
@@ -1029,74 +1097,30 @@ impl StudioUiState {
                 signals.config_dirty = true;
             }
         }
-
-        // Transition footer pinned at bottom of Left Rail
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Transición").size(11.0).color(theme::TEXT_MUTED));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let is_fade = config.transition == TransitionKind::Fade;
-                    if ui
-                        .small_button(if is_fade {
-                            format!("Fade · {}ms", config.transition_ms)
-                        } else {
-                            "Corte directo".to_string()
-                        })
-                        .clicked()
-                    {
-                        config.transition = if is_fade {
-                            TransitionKind::Cut
-                        } else {
-                            TransitionKind::Fade
-                        };
-                        signals.config_dirty = true;
-                    }
-                });
-            });
-        });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_bottom_dock(
+    fn draw_inspector_pane(
         &mut self,
         ui: &mut egui::Ui,
         config: &mut StudioConfig,
-        audio_engine: &AudioEngine,
-        recording_stats: &RecordingStats,
-        stream_stats: &StreamStats,
-        telemetry: &EngineTelemetry,
+        history: &mut UndoStack<StudioConfig>,
+        layer_sizes: &HashMap<String, [f32; 2]>,
         signals: &mut UiSignals,
     ) {
-        let total_w = ui.available_width();
-        let col_gap = 10.0;
-        let usable = (total_w - col_gap * 2.0 - 2.0).max(500.0);
-        let widths = [
-            (usable * 0.48).floor(), // Mezclador de Audio
-            (usable * 0.25).floor(), // Destinos
-            (usable * 0.27).floor(), // Control Room
-        ];
-        let h = ui.available_height();
-
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = col_gap;
-
-            dock_card(ui, widths[0], h, |ui| {
-                self.draw_audio_module(ui, config, audio_engine, signals);
-            });
-            dock_card(ui, widths[1], h, |ui| {
-                self.draw_destinations_module(ui, config, stream_stats, signals);
-            });
-            dock_card(ui, widths[2], h, |ui| {
-                self.draw_control_room_module(
-                    ui,
-                    config,
-                    recording_stats,
-                    stream_stats,
-                    telemetry,
-                    signals,
+        if self.selected_layer_id.is_none() {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new(
+                        "Selecciona una capa en el lienzo o en\n«Capas / Fuentes» para ajustar su posición,\nnitidez CAS, bordes o recorte.",
+                    )
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
                 );
             });
-        });
+            return;
+        }
+        ui.spacing_mut().slider_width = (ui.available_width() - 105.0).max(70.0);
+        self.draw_layer_inspector(ui, config, history, layer_sizes, signals);
     }
 
     fn draw_audio_module(
@@ -1196,6 +1220,8 @@ impl StudioUiState {
                             );
 
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.spacing_mut().button_padding = Vec2::new(3.0, 1.0);
                                 let mute_btn = egui::Button::new(
                                     RichText::new(if ch.muted { "MUTE" } else { "ON" })
                                         .size(10.0)
@@ -1210,15 +1236,17 @@ impl StudioUiState {
                                 } else {
                                     theme::BG_ELEVATED
                                 })
-                                .min_size(Vec2::new(38.0, 20.0));
+                                .min_size(Vec2::new(36.0, 20.0));
                                 if ui.add(mute_btn).clicked() {
                                     ch.muted = !ch.muted;
                                     signals.config_dirty = true;
                                     signals.audio_channels_dirty = true;
                                 }
 
+                                // Reserve exact room for LIVE (36px) + 4 track pills (4*21px) + spacing
+                                let controls_reserve = 132.0;
                                 ui.spacing_mut().slider_width =
-                                    (ui.available_width() - 144.0).max(70.0);
+                                    (ui.available_width() - controls_reserve).max(48.0);
                                 if ui
                                     .add(
                                         egui::Slider::new(&mut ch.gain_db, -48.0..=12.0)
@@ -1231,68 +1259,79 @@ impl StudioUiState {
                                     signals.audio_channels_dirty = true;
                                 }
 
-                                let live_btn = egui::Button::new(
-                                    RichText::new("LIVE").size(9.5).color(if ch.stream_enabled {
-                                        Color32::WHITE
-                                    } else {
-                                        theme::TEXT_MUTED
-                                    }),
-                                )
-                                .fill(if ch.stream_enabled {
-                                    Color32::from_rgb(20, 72, 42)
-                                } else {
-                                    theme::BG_CANVAS
-                                })
-                                .stroke(if ch.stream_enabled {
-                                    Stroke::new(1.0, theme::OK_GREEN)
-                                } else {
-                                    Stroke::NONE
-                                })
-                                .min_size(Vec2::new(34.0, 18.0));
-                                if ui
-                                    .add(live_btn)
-                                    .on_hover_text(
-                                        "Enviar este canal al directo RTMP (desactívalo para música DMCA)",
-                                    )
-                                    .clicked()
-                                {
-                                    ch.stream_enabled = !ch.stream_enabled;
-                                    signals.config_dirty = true;
-                                    signals.audio_channels_dirty = true;
-                                }
-
-                                for trk in 0..4u8 {
-                                    let on = ch.has_track(trk);
-                                    let pill = egui::Button::new(
-                                        RichText::new(format!("{}", trk + 1)).size(10.0).color(
-                                            if on {
-                                                Color32::WHITE
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        for trk in (0..4u8).rev() {
+                                            let on = ch.has_track(trk);
+                                            let pill = egui::Button::new(
+                                                RichText::new(format!("{}", trk + 1)).size(10.0).color(
+                                                    if on {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        theme::TEXT_MUTED
+                                                    },
+                                                ),
+                                            )
+                                            .fill(if on {
+                                                theme::ACCENT_SOFT
                                             } else {
-                                                theme::TEXT_MUTED
-                                            },
-                                        ),
-                                    )
-                                    .fill(if on {
-                                        theme::ACCENT_SOFT
-                                    } else {
-                                        theme::BG_CANVAS
-                                    })
-                                    .stroke(if on {
-                                        Stroke::new(1.0, theme::ACCENT)
-                                    } else {
-                                        Stroke::NONE
-                                    })
-                                    .min_size(Vec2::new(18.0, 18.0));
-                                    if ui
-                                        .add(pill)
-                                        .on_hover_text(format!("Incluir en pista MP4 {}", trk + 1))
-                                        .clicked()
-                                    {
-                                        ch.toggle_track(trk);
-                                        signals.config_dirty = true;
-                                        signals.audio_channels_dirty = true;
-                                    }
-                                }
+                                                theme::BG_CANVAS
+                                            })
+                                            .stroke(if on {
+                                                Stroke::new(1.0, theme::ACCENT)
+                                            } else {
+                                                Stroke::NONE
+                                            })
+                                            .min_size(Vec2::new(18.0, 18.0));
+                                            if ui
+                                                .add(pill)
+                                                .on_hover_text(format!(
+                                                    "Incluir en pista MP4 {}",
+                                                    trk + 1
+                                                ))
+                                                .clicked()
+                                            {
+                                                ch.toggle_track(trk);
+                                                signals.config_dirty = true;
+                                                signals.audio_channels_dirty = true;
+                                            }
+                                        }
+
+                                        let live_btn = egui::Button::new(
+                                            RichText::new("LIVE").size(9.5).color(
+                                                if ch.stream_enabled {
+                                                    Color32::WHITE
+                                                } else {
+                                                    theme::TEXT_MUTED
+                                                },
+                                            ),
+                                        )
+                                        .fill(if ch.stream_enabled {
+                                            Color32::from_rgb(20, 72, 42)
+                                        } else {
+                                            theme::BG_CANVAS
+                                        })
+                                        .stroke(if ch.stream_enabled {
+                                            Stroke::new(1.0, theme::OK_GREEN)
+                                        } else {
+                                            Stroke::NONE
+                                        })
+                                        .min_size(Vec2::new(34.0, 18.0));
+                                        if ui
+                                            .add(live_btn)
+                                            .on_hover_text(
+                                                "Enviar este canal al directo RTMP (desactívalo para música DMCA)",
+                                            )
+                                            .clicked()
+                                        {
+                                            ch.stream_enabled = !ch.stream_enabled;
+                                            signals.config_dirty = true;
+                                            signals.audio_channels_dirty = true;
+                                        }
+                                    },
+                                );
                             });
                         });
                     ui.add_space(3.0);
@@ -2908,7 +2947,9 @@ fn show_studio_modal(
     body: impl FnOnce(&mut egui::Ui),
 ) -> bool {
     let mut closed_by_x = false;
-    let modal_resp = egui::Modal::new(egui::Id::unique(id_salt))
+    let modal_id = egui::Id::unique(id_salt);
+    let modal_resp = egui::Modal::new(modal_id)
+        .area(egui::Modal::default_area(modal_id).fade_in(false))
         .backdrop_color(Color32::from_rgba_unmultiplied(5, 6, 10, 180))
         .frame(
             egui::Frame::new()
@@ -2979,19 +3020,96 @@ fn draw_stereo_vu_bar(ui: &mut egui::Ui, peak_l: f32, peak_r: f32) {
     }
 }
 
-fn dock_card(ui: &mut egui::Ui, width: f32, height: f32, body: impl FnOnce(&mut egui::Ui)) {
-    let inner_w = (width - 22.0).max(80.0);
-    let inner_h = (height - 18.0).max(80.0);
-    egui::Frame::new()
-        .fill(theme::BG_CARD)
-        .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 8))
-        .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(inner_w, inner_h));
-            ui.set_max_size(Vec2::new(inner_w, inner_h));
-            ui.vertical(body);
-        });
+struct StudioTabViewer<'a> {
+    state: &'a mut StudioUiState,
+    config: &'a mut StudioConfig,
+    history: &'a mut UndoStack<StudioConfig>,
+    layer_sizes: &'a HashMap<String, [f32; 2]>,
+    audio_engine: &'a AudioEngine,
+    recording_stats: &'a RecordingStats,
+    stream_stats: &'a StreamStats,
+    telemetry: &'a EngineTelemetry,
+    signals: &'a mut UiSignals,
+    modal_open: bool,
+}
+
+impl TabViewer for StudioTabViewer<'_> {
+    type Tab = StudioPane;
+
+    fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+        egui::Id::unique(("zlive_pane", *tab))
+    }
+
+    fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+        tab.title().into()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        self.state.last_pane_rects.insert(*tab, ui.max_rect());
+        match tab {
+            StudioPane::Viewport => {
+                let rect = ui.max_rect();
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, theme::BG_CANVAS);
+                let res = self.state.canvas_interaction.show_viewport(
+                    ui,
+                    self.config,
+                    self.history,
+                    &mut self.state.active_canvas,
+                    &mut self.state.selected_layer_id,
+                    self.layer_sizes,
+                    self.modal_open,
+                );
+                self.signals.config_dirty |= res.dirty;
+            }
+            StudioPane::Scenes => {
+                self.state
+                    .draw_scenes_pane(ui, self.config, self.history, self.signals);
+            }
+            StudioPane::Sources => {
+                self.state
+                    .draw_sources_pane(ui, self.config, self.history, self.signals);
+            }
+            StudioPane::AudioMixer => {
+                self.state
+                    .draw_audio_module(ui, self.config, self.audio_engine, self.signals);
+            }
+            StudioPane::Destinations => {
+                self.state
+                    .draw_destinations_module(ui, self.config, self.stream_stats, self.signals);
+            }
+            StudioPane::ControlRoom => {
+                self.state.draw_control_room_module(
+                    ui,
+                    self.config,
+                    self.recording_stats,
+                    self.stream_stats,
+                    self.telemetry,
+                    self.signals,
+                );
+            }
+            StudioPane::Inspector => {
+                self.state.draw_inspector_pane(
+                    ui,
+                    self.config,
+                    self.history,
+                    self.layer_sizes,
+                    self.signals,
+                );
+            }
+        }
+    }
+
+    fn is_closeable(&self, tab: &Self::Tab) -> bool {
+        *tab != StudioPane::Viewport && !self.config.dock_locked
+    }
+
+    fn allowed_in_windows(&self, tab: &mut Self::Tab) -> bool {
+        *tab != StudioPane::Viewport
+    }
+
+    fn scroll_bars(&self, _tab: &Self::Tab) -> [bool; 2] {
+        [false, false]
+    }
 }
 
 fn draw_toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> bool {
@@ -3051,4 +3169,309 @@ fn format_kbps(kbps: u32) -> String {
 fn short_gpu_name(name: &str) -> String {
     name.replace("NVIDIA GeForce ", "")
         .replace("AMD Radeon(TM) ", "AMD ")
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use crate::dock::{StudioPane, float_pane};
+
+    fn test_fixture() -> (StudioConfig, UndoStack<StudioConfig>, StudioUiState, AudioEngine) {
+        let cfg = StudioConfig::default_studio(r"\\.\DISPLAY1", "Monitor 1 (1920x1080)");
+        let hist = UndoStack::new(32);
+        let ui_state = StudioUiState::from_config(&cfg);
+        let audio = AudioEngine::start(vec![]);
+        (cfg, hist, ui_state, audio)
+    }
+
+    fn run_frame(
+        ctx: &egui::Context,
+        size: Vec2,
+        events: Vec<egui::Event>,
+        ui_state: &mut StudioUiState,
+        cfg: &mut StudioConfig,
+        hist: &mut UndoStack<StudioConfig>,
+        audio: &AudioEngine,
+    ) {
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        };
+        let layer_sizes = HashMap::new();
+        let rec_stats = RecordingStats::default();
+        let stream_stats = StreamStats::default();
+        let telem = EngineTelemetry {
+            gpu_name: "Test GPU".to_string(),
+            compositor_fps: 60.0,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            let _ = ui_state.render(
+                ui,
+                cfg,
+                hist,
+                &[],
+                &[],
+                &layer_sizes,
+                audio,
+                &[],
+                &[],
+                &rec_stats,
+                &stream_stats,
+                &telem,
+            );
+        });
+        out.textures_delta.clear();
+    }
+
+    fn ptr_move(pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerMoved(pos)
+    }
+
+    fn ptr_btn(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn dock_separator_drag_resizes_scenes_and_viewport() {
+        let (mut cfg, mut hist, mut ui_state, audio) = test_fixture();
+        let ctx = egui::Context::default();
+        let size = Vec2::new(1600.0, 900.0);
+
+        for _ in 0..3 {
+            run_frame(&ctx, size, vec![], &mut ui_state, &mut cfg, &mut hist, &audio);
+        }
+
+        let scenes_before = ui_state.last_pane_rects[&StudioPane::Scenes];
+        let vp_before = ui_state.last_pane_rects[&StudioPane::Viewport];
+        let sep_x = (scenes_before.right() + vp_before.left()) * 0.5;
+        let sep_y = scenes_before.center().y;
+
+        run_frame(&ctx, size, vec![ptr_move(egui::pos2(sep_x, sep_y))], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_btn(egui::pos2(sep_x, sep_y), true)], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_move(egui::pos2(sep_x + 60.0, sep_y))], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_move(egui::pos2(sep_x + 120.0, sep_y))], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_btn(egui::pos2(sep_x + 120.0, sep_y), false)], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![], &mut ui_state, &mut cfg, &mut hist, &audio);
+
+        let scenes_after = ui_state.last_pane_rects[&StudioPane::Scenes];
+        let vp_after = ui_state.last_pane_rects[&StudioPane::Viewport];
+        assert!(
+            scenes_after.width() > scenes_before.width() + 80.0,
+            "Scenes pane must grow when dragging separator right (before={}, after={})",
+            scenes_before.width(),
+            scenes_after.width()
+        );
+        assert!(
+            vp_after.width() < vp_before.width() - 80.0,
+            "Viewport pane must shrink when dragging separator right (before={}, after={})",
+            vp_before.width(),
+            vp_after.width()
+        );
+    }
+
+    #[test]
+    fn dock_panel_can_undock_float_and_move_as_window() {
+        let (mut cfg, mut hist, mut ui_state, audio) = test_fixture();
+        let ctx = egui::Context::default();
+        let size = Vec2::new(1600.0, 900.0);
+
+        for _ in 0..2 {
+            run_frame(&ctx, size, vec![], &mut ui_state, &mut cfg, &mut hist, &audio);
+        }
+
+        let start_rect = Rect::from_min_size(egui::pos2(220.0, 140.0), Vec2::new(280.0, 240.0));
+        float_pane(&mut ui_state.dock_state, StudioPane::Scenes, start_rect);
+        for _ in 0..3 {
+            run_frame(&ctx, size, vec![], &mut ui_state, &mut cfg, &mut hist, &audio);
+        }
+        assert_eq!(
+            ui_state.dock_state.surfaces_count(),
+            2,
+            "Undocked panel must create a floating window surface"
+        );
+        let scenes_before = ui_state.last_pane_rects[&StudioPane::Scenes];
+        let grab = egui::pos2(scenes_before.center().x, scenes_before.top() - 12.0);
+
+        run_frame(&ctx, size, vec![ptr_move(grab)], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_btn(grab, true)], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_move(grab + Vec2::new(90.0, 55.0))], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_move(grab + Vec2::new(180.0, 110.0))], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_btn(grab + Vec2::new(180.0, 110.0), false)], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![], &mut ui_state, &mut cfg, &mut hist, &audio);
+
+        let scenes_after = ui_state.last_pane_rects[&StudioPane::Scenes];
+        let dx = scenes_after.min.x - scenes_before.min.x;
+        let dy = scenes_after.min.y - scenes_before.min.y;
+        assert!(
+            dx > 100.0 && dy > 60.0,
+            "Floating window must move when dragging its titlebar (dx={dx}, dy={dy})"
+        );
+    }
+
+    #[test]
+    fn dock_layout_persists_to_json_and_resets_cleanly() {
+        let (mut cfg, mut hist, mut ui_state, audio) = test_fixture();
+        let ctx = egui::Context::default();
+        let size = Vec2::new(1600.0, 900.0);
+
+        float_pane(
+            &mut ui_state.dock_state,
+            StudioPane::Destinations,
+            Rect::from_min_size(egui::pos2(360.0, 200.0), Vec2::new(300.0, 240.0)),
+        );
+        ui_state.dock_layout_dirty = true;
+        cfg.dock_locked = true;
+        run_frame(&ctx, size, vec![], &mut ui_state, &mut cfg, &mut hist, &audio);
+        assert!(cfg.dock_layout.is_some(), "dock_layout JSON must be saved");
+
+        let json = serde_json::to_string(&cfg).expect("serialize StudioConfig");
+        let loaded: StudioConfig = serde_json::from_str(&json).expect("deserialize StudioConfig");
+        assert!(loaded.dock_locked, "dock_locked must roundtrip");
+
+        let mut restored_ui = StudioUiState::from_config(&loaded);
+        assert_eq!(restored_ui.dock_state.surfaces_count(), 2);
+
+        restored_ui.reset_dock_layout();
+        assert_eq!(restored_ui.dock_state.surfaces_count(), 1);
+        for pane in [
+            StudioPane::Viewport,
+            StudioPane::Scenes,
+            StudioPane::Sources,
+            StudioPane::AudioMixer,
+            StudioPane::Destinations,
+            StudioPane::ControlRoom,
+            StudioPane::Inspector,
+        ] {
+            assert!(
+                restored_ui.dock_state.find_tab(&pane).is_some(),
+                "pane {pane:?} missing after reset"
+            );
+        }
+    }
+
+    #[test]
+    fn canvas_layer_drag_and_edge_handle_resize_work() {
+        let (mut cfg, mut hist, mut ui_state, audio) = test_fixture();
+        let ctx = egui::Context::default();
+        let size = Vec2::new(1600.0, 900.0);
+        cfg.viewport_mode = ViewportMode::HorizontalOnly;
+
+        let display_id = cfg
+            .active_scene()
+            .unwrap()
+            .layers
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        ui_state.active_canvas = CanvasKind::Horizontal;
+        ui_state.selected_layer_id = Some(display_id.clone());
+
+        for _ in 0..3 {
+            run_frame(&ctx, size, vec![], &mut ui_state, &mut cfg, &mut hist, &audio);
+        }
+
+        // Compute the exact screen rect of the 16:9 Horizontal canvas inside Viewport pane
+        let vp_rect = ui_state.last_pane_rects[&StudioPane::Viewport];
+        let avail = vp_rect.shrink2(egui::vec2(18.0, 14.0));
+        let header_h = 22.0;
+        let max_h = (avail.height() - header_h).max(40.0);
+        let max_w = avail.width().max(40.0);
+        let aspect = CanvasKind::Horizontal.aspect_ratio();
+        let (cw, ch) = if max_w / max_h > aspect {
+            (max_h * aspect, max_h)
+        } else {
+            (max_w, max_w / aspect)
+        };
+        let canvas_rect = Rect::from_min_size(
+            egui::pos2(avail.center().x - cw * 0.5, avail.center().y - (ch + header_h) * 0.5 + header_h),
+            Vec2::new(cw, ch),
+        );
+
+        // 1. Grab the bottom-right corner handle (right on the canvas edge!) and shrink inward
+        let corner = canvas_rect.right_bottom();
+        run_frame(&ctx, size, vec![ptr_move(corner)], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_btn(corner, true)], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_move(corner - Vec2::new(60.0, 34.0))], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_move(corner - Vec2::new(120.0, 68.0))], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_btn(corner - Vec2::new(120.0, 68.0), false)], &mut ui_state, &mut cfg, &mut hist, &audio);
+
+        let after_resize = cfg.active_scene().unwrap().layer(&display_id).unwrap().horizontal;
+        assert!(
+            after_resize.width < 1920.0 && after_resize.height < 1080.0,
+            "Bottom-right edge handle must resize full-canvas layer (got {}x{})",
+            after_resize.width,
+            after_resize.height
+        );
+        assert!(hist.can_undo(), "Resize must record an Undo snapshot");
+
+        // 2. Now drag the center of the resized layer to move it
+        let layer_center = egui::pos2(
+            canvas_rect.left() + ((after_resize.x + after_resize.width * 0.5) / 1920.0) * cw,
+            canvas_rect.top() + ((after_resize.y + after_resize.height * 0.5) / 1080.0) * ch,
+        );
+        let x0 = after_resize.x;
+        let y0 = after_resize.y;
+        run_frame(&ctx, size, vec![ptr_move(layer_center)], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_btn(layer_center, true)], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_move(layer_center + Vec2::new(40.0, 25.0))], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_move(layer_center + Vec2::new(80.0, 50.0))], &mut ui_state, &mut cfg, &mut hist, &audio);
+        run_frame(&ctx, size, vec![ptr_btn(layer_center + Vec2::new(80.0, 50.0), false)], &mut ui_state, &mut cfg, &mut hist, &audio);
+
+        let after_move = cfg.active_scene().unwrap().layer(&display_id).unwrap().horizontal;
+        assert!(
+            after_move.x > x0 + 50.0 && after_move.y > y0 + 30.0,
+            "Dragging layer center must move it (before=({x0},{y0}), after=({},{}))",
+            after_move.x,
+            after_move.y
+        );
+    }
+
+    #[test]
+    fn all_default_docks_fit_inside_viewport_without_overflow() {
+        for (w, h) in [(1440.0, 860.0), (1920.0, 1080.0)] {
+            let (mut cfg, mut hist, mut ui_state, audio) = test_fixture();
+            let ctx = egui::Context::default();
+            let size = Vec2::new(w, h);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+
+            for _ in 0..3 {
+                run_frame(&ctx, size, vec![], &mut ui_state, &mut cfg, &mut hist, &audio);
+            }
+
+            for pane in [
+                StudioPane::Viewport,
+                StudioPane::Scenes,
+                StudioPane::Sources,
+                StudioPane::AudioMixer,
+                StudioPane::Destinations,
+                StudioPane::ControlRoom,
+                StudioPane::Inspector,
+            ] {
+                let r = ui_state
+                    .last_pane_rects
+                    .get(&pane)
+                    .copied()
+                    .unwrap_or_else(|| panic!("pane {pane:?} not rendered at {w}x{h}"));
+                assert!(
+                    r.width() >= 180.0 && r.height() >= 120.0,
+                    "pane {pane:?} too small at {w}x{h}: {r:?}"
+                );
+                assert!(
+                    r.left() >= screen.left() - 2.0
+                        && r.top() >= screen.top() - 2.0
+                        && r.right() <= screen.right() + 2.0
+                        && r.bottom() <= screen.bottom() + 2.0,
+                    "pane {pane:?} overflows screen {screen:?}: {r:?}"
+                );
+            }
+        }
+    }
 }

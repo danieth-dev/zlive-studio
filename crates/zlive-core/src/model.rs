@@ -584,6 +584,10 @@ pub struct StudioConfig {
     pub record_profile: RecordEncoderConfig,
     #[serde(default)]
     pub window_state: Option<WindowState>,
+    #[serde(default)]
+    pub dock_locked: bool,
+    #[serde(default)]
+    pub dock_layout: Option<serde_json::Value>,
 }
 
 impl StudioConfig {
@@ -711,6 +715,8 @@ impl StudioConfig {
             stream_profile: StreamEncoderConfig::default(),
             record_profile: RecordEncoderConfig::default(),
             window_state: None,
+            dock_locked: false,
+            dock_layout: None,
         }
     }
 

@@ -11,15 +11,16 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_SHADER_RESOURCE,
-    D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
-    D3D11_BLEND_OP_ADD, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
-    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC,
-    D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC,
+    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX, D3D11_BUFFER_DESC,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA,
+    D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
     ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11InputLayout, ID3D11PixelShader,
     ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
     ID3D11Texture2D, ID3D11VertexShader,
@@ -859,4 +860,122 @@ unsafe fn create_sampler(
             .context("CreateSamplerState(egui) failed")?;
     }
     sampler.ok_or_else(|| anyhow!("null egui sampler"))
+}
+
+/// Offscreen D3D11 RGBA8 render target + CPU staging readback texture for headless UI verification.
+pub struct OffscreenRenderTarget {
+    width: u32,
+    height: u32,
+    texture: ID3D11Texture2D,
+    rtv: ID3D11RenderTargetView,
+    staging: ID3D11Texture2D,
+}
+
+impl OffscreenRenderTarget {
+    pub fn new(gpu: &GpuContext, width: u32, height: u32) -> Result<Self> {
+        let w = width.max(1);
+        let h = height.max(1);
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        // SAFETY: Creates offscreen RGBA8 render target, its RTV, and matching CPU-readable staging texture.
+        unsafe {
+            let mut texture = None;
+            gpu.device()
+                .CreateTexture2D(&rt_desc, None, Some(&mut texture))
+                .context("CreateTexture2D(offscreen RT) failed")?;
+            let texture = texture.ok_or_else(|| anyhow!("null offscreen RT texture"))?;
+
+            let mut rtv = None;
+            gpu.device()
+                .CreateRenderTargetView(&texture, None, Some(&mut rtv))
+                .context("CreateRenderTargetView(offscreen) failed")?;
+            let rtv = rtv.ok_or_else(|| anyhow!("null offscreen RTV"))?;
+
+            let mut staging = None;
+            gpu.device()
+                .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                .context("CreateTexture2D(offscreen staging) failed")?;
+            let staging = staging.ok_or_else(|| anyhow!("null offscreen staging texture"))?;
+
+            Ok(Self {
+                width: w,
+                height: h,
+                texture,
+                rtv,
+                staging,
+            })
+        }
+    }
+
+    pub fn size(&self) -> [u32; 2] {
+        [self.width, self.height]
+    }
+
+    pub fn begin_frame(&self, gpu: &GpuContext, clear_rgba: [f32; 4]) {
+        let ctx = gpu.context();
+        // SAFETY: Binds our valid offscreen RTV and viewport, then clears to `clear_rgba`.
+        unsafe {
+            ctx.OMSetRenderTargets(Some(&[Some(self.rtv.clone())]), None);
+            ctx.ClearRenderTargetView(&self.rtv, &clear_rgba);
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: self.width as f32,
+                Height: self.height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            ctx.RSSetViewports(Some(&[vp]));
+        }
+    }
+
+    pub fn readback_rgba(&self, gpu: &GpuContext) -> Result<Vec<u8>> {
+        let ctx = gpu.context();
+        let row_bytes = (self.width as usize) * 4;
+        let mut out = vec![0u8; row_bytes * (self.height as usize)];
+        // SAFETY: Copies rendered VRAM texture to staging texture, maps for CPU read, copies row by row.
+        unsafe {
+            ctx.CopyResource(&self.staging, &self.texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .context("Map(offscreen staging) failed")?;
+            let pitch = mapped.RowPitch as usize;
+            let src_base = mapped.pData.cast::<u8>();
+            for y in 0..(self.height as usize) {
+                let src = src_base.add(y * pitch);
+                let dst = out.as_mut_ptr().add(y * row_bytes);
+                std::ptr::copy_nonoverlapping(src, dst, row_bytes);
+            }
+            ctx.Unmap(&self.staging, 0);
+        }
+        Ok(out)
+    }
 }

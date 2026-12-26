@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod canvas_view;
+mod dock;
 mod engine;
 mod studio_ui;
 mod theme;
@@ -29,8 +30,9 @@ use zlive_core::{
     log_file_path, logs_dir, save_atomic,
 };
 use zlive_gpu::{
-    Compositor, EguiD3D11Painter, GpuContext, Nv12Converter, Nv12Surface, SingleInstanceGuard,
-    SwapChainPresenter, attach_parent_console, enumerate_adapters, query_process_ram_mb,
+    Compositor, EguiD3D11Painter, GpuContext, Nv12Converter, Nv12Surface, OffscreenRenderTarget,
+    SingleInstanceGuard, SwapChainPresenter, attach_parent_console, enumerate_adapters,
+    query_process_ram_mb,
 };
 use zlive_stream::mock_server::MockRtmpServer;
 
@@ -139,6 +141,8 @@ fn main() -> Result<()> {
         Some(SelftestMode::Record)
     } else if args.iter().any(|a| a == "--selftest-stream") {
         Some(SelftestMode::Stream)
+    } else if args.iter().any(|a| a == "--selftest-ui") {
+        Some(SelftestMode::Ui)
     } else {
         None
     };
@@ -176,6 +180,7 @@ enum SelftestMode {
     Compositor,
     Record,
     Stream,
+    Ui,
 }
 
 /// Hardware & zero-copy pipeline verification suite runnable on the user's real machine.
@@ -404,6 +409,182 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                 let _ = std::fs::remove_file(p);
             }
         }
+        SelftestMode::Ui => {
+            let args: Vec<String> = std::env::args().collect();
+            let out_dir = args
+                .windows(2)
+                .find(|w| w[0] == "--out-dir")
+                .map(|w| std::path::PathBuf::from(&w[1]))
+                .unwrap_or_else(std::env::temp_dir);
+            std::fs::create_dir_all(&out_dir)?;
+
+            // Populate real WGC textures into the dual compositor
+            for _ in 0..5 {
+                captures.sync_and_poll(&gpu, &active_layers);
+                composite_scene(&gpu, &mut compositor, &captures, &active_layers);
+                std::thread::sleep(Duration::from_millis(16));
+            }
+
+            let offscreen = OffscreenRenderTarget::new(&gpu, 1600, 900)?;
+            let mut painter = EguiD3D11Painter::new(&gpu)?;
+            let shared = compositor.shared_handles()?;
+            let h_srv = gpu.open_shared_bgra_srv(shared.0)?;
+            let v_srv = gpu.open_shared_bgra_srv(shared.1)?;
+            painter.register_user_texture(0, h_srv);
+            painter.register_user_texture(1, v_srv);
+
+            let egui_ctx = egui::Context::default();
+            theme::apply_studio_theme(&egui_ctx);
+
+            let audio = AudioEngine::start(cfg.audio_channels.clone());
+            let mut ui_cfg = cfg.clone();
+            let mut history = UndoStack::new(32);
+            let mut ui_state = StudioUiState::from_config(&ui_cfg);
+            let displays = captures.displays().to_vec();
+            let windows = captures.windows().to_vec();
+            let layer_sizes = std::collections::HashMap::new();
+            let rec_stats = zlive_encode::RecordingStats::default();
+            let stream_stats = zlive_stream::StreamStats::default();
+            let telem = zlive_core::EngineTelemetry {
+                gpu_name: gpu.adapter_info().name.clone(),
+                gpu_vram_mb: gpu.adapter_info().dedicated_vram_mb,
+                compositor_fps: 60.0,
+                gpu_frame_ms: 0.24,
+                process_ram_mb: query_process_ram_mb(),
+                ..Default::default()
+            };
+
+            let mut sim_time = 0.0f64;
+            let mut render_frame = |painter: &mut EguiD3D11Painter,
+                                    ui_state: &mut StudioUiState,
+                                    ui_cfg: &mut StudioConfig,
+                                    history: &mut UndoStack<StudioConfig>,
+                                    events: Vec<egui::Event>,
+                                    save_path: Option<&std::path::Path>|
+             -> Result<()> {
+                sim_time += 0.25;
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1600.0, 900.0),
+                    )),
+                    time: Some(sim_time),
+                    events,
+                    ..Default::default()
+                };
+                let mut full_output = egui_ctx.run_ui(raw_input, |ui| {
+                    let _ = ui_state.render(
+                        ui,
+                        ui_cfg,
+                        history,
+                        &displays,
+                        &windows,
+                        &layer_sizes,
+                        &audio,
+                        &[],
+                        &[],
+                        &rec_stats,
+                        &stream_stats,
+                        &telem,
+                    );
+                });
+                let primitives = egui_ctx
+                    .tessellate(full_output.shapes, full_output.pixels_per_point);
+                offscreen.begin_frame(&gpu, [0.035, 0.039, 0.059, 1.0]);
+                painter.paint(
+                    &gpu,
+                    offscreen.size(),
+                    1.0,
+                    &primitives,
+                    &mut full_output.textures_delta,
+                );
+                gpu.flush();
+                if let Some(p) = save_path {
+                    let rgba = offscreen.readback_rgba(&gpu)?;
+                    let img = image::RgbaImage::from_raw(1600, 900, rgba)
+                        .ok_or_else(|| anyhow!("failed constructing RgbaImage"))?;
+                    img.save(p)?;
+                    println!("Saved UI proof screenshot: {}", p.display());
+                }
+                Ok(())
+            };
+
+            // Proof 1: Default OBS-style resizable dock layout (7 panes)
+            for _ in 0..3 {
+                render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
+            }
+            render_frame(
+                &mut painter,
+                &mut ui_state,
+                &mut ui_cfg,
+                &mut history,
+                vec![],
+                Some(&out_dir.join("proof_1_default_docks.png")),
+            )?;
+
+            // Proof 2: Drag left separator wider by +120px, undock Escenas as floating window, move over stage!
+            let scenes_r = ui_state.last_pane_rects[&dock::StudioPane::Scenes];
+            let vp_r = ui_state.last_pane_rects[&dock::StudioPane::Viewport];
+            let sep_x = (scenes_r.right() + vp_r.left()) * 0.5;
+            let sep_y = scenes_r.center().y;
+            let ptr = egui::Event::PointerMoved;
+            let btn = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![ptr(egui::pos2(sep_x, sep_y))], None)?;
+            render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![btn(egui::pos2(sep_x, sep_y), true)], None)?;
+            render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![ptr(egui::pos2(sep_x + 60.0, sep_y))], None)?;
+            render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![ptr(egui::pos2(sep_x + 120.0, sep_y))], None)?;
+            render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![btn(egui::pos2(sep_x + 120.0, sep_y), false)], None)?;
+            render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
+
+            dock::float_pane(
+                &mut ui_state.dock_state,
+                dock::StudioPane::Scenes,
+                egui::Rect::from_min_size(egui::pos2(440.0, 120.0), egui::vec2(290.0, 260.0)),
+            );
+            for _ in 0..3 {
+                render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
+            }
+            if let Some(first_layer) = ui_cfg
+                .active_scene()
+                .and_then(|s| s.layers.last())
+                .map(|l| l.id.clone())
+            {
+                ui_state.selected_layer_id = Some(first_layer);
+            }
+            for _ in 0..2 {
+                render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
+            }
+            render_frame(
+                &mut painter,
+                &mut ui_state,
+                &mut ui_cfg,
+                &mut history,
+                vec![],
+                Some(&out_dir.join("proof_2_resized_and_floating.png")),
+            )?;
+
+            // Proof 3: Open Ajustes de ZLive modal (bright foreground card, backdrop behind)
+            ui_state.dock_state = dock::default_dock_state();
+            ui_state.show_settings = true;
+            for _ in 0..2 {
+                render_frame(&mut painter, &mut ui_state, &mut ui_cfg, &mut history, vec![], None)?;
+            }
+            render_frame(
+                &mut painter,
+                &mut ui_state,
+                &mut ui_cfg,
+                &mut history,
+                vec![],
+                Some(&out_dir.join("proof_3_settings_modal.png")),
+            )?;
+
+            drop(audio);
+        }
         SelftestMode::Compositor => {
             let frames = 120u32;
             let bench_start = Instant::now();
@@ -497,9 +678,9 @@ impl ZLiveApp {
             audio_engine,
             audio_apps,
             microphones,
+            ui_state: StudioUiState::from_config(&config),
             config,
             history: UndoStack::new(64),
-            ui_state: StudioUiState::default(),
             surface: None,
             last_ui_tick: Instant::now(),
             config_dirty_since: None,
