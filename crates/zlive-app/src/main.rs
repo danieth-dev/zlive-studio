@@ -757,6 +757,7 @@ struct ZLiveApp {
     surface: Option<GpuSurfaceState>,
     last_ui_tick: Instant,
     config_dirty_since: Option<Instant>,
+    window_focused: bool,
     force_exit: bool,
 }
 
@@ -815,6 +816,7 @@ impl ZLiveApp {
             surface: None,
             last_ui_tick: Instant::now(),
             config_dirty_since: None,
+            window_focused: true,
             force_exit: false,
         })
     }
@@ -897,9 +899,11 @@ impl ZLiveApp {
 
     fn ui_interval(&self) -> Duration {
         if self.config.game_mode {
-            Duration::from_millis(125)
+            Duration::from_millis(125) // ~8 Hz in Game Mode
+        } else if !self.window_focused {
+            Duration::from_millis(66) // ~15 Hz when unfocused behind a game (engine stays 60.00 Hz!)
         } else {
-            Duration::from_millis(16)
+            Duration::from_millis(16) // 60 Hz while actively interacting with ZLive
         }
     }
 
@@ -1065,6 +1069,12 @@ impl ApplicationHandler for ZLiveApp {
                     warn!("Final config save failed: {err:#}");
                 }
                 event_loop.exit();
+            }
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if focused && let Some(surface) = self.surface.as_ref() {
+                    surface.window.request_redraw();
+                }
             }
             WindowEvent::Moved(_) => {
                 self.capture_window_state();

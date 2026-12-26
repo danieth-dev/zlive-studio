@@ -188,7 +188,6 @@ impl ActiveRecording {
 struct StreamEncoderSlot {
     encoder: HardwareVideoEncoder,
     codec: VideoCodec,
-    last_idr_at: Instant,
     force_idr_next: bool,
 }
 
@@ -196,10 +195,18 @@ struct ActiveStreaming {
     manager: MultistreamManager,
     enc_h: Option<StreamEncoderSlot>,
     enc_v: Option<StreamEncoderSlot>,
-    started_at: Option<Instant>,
-    nominal_frame_dur_100ns: i64,
-    last_pts_100ns: i64,
-    keyframe_interval: Duration,
+    fps: u32,
+    frame_index: u64,
+    gop_frames: u64,
+}
+
+impl ActiveStreaming {
+    fn next_cfr_pts_and_dur(&self) -> (i64, i64) {
+        let fps = self.fps.max(1) as u128;
+        let pts = ((self.frame_index as u128 * 10_000_000) / fps) as i64;
+        let next_pts = (((self.frame_index + 1) as u128 * 10_000_000) / fps) as i64;
+        (pts, (next_pts - pts).max(1))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -369,31 +376,17 @@ fn engine_thread_loop(
             None
         };
 
-        // 2a. Stream Encoding (Horizontal 16:9 and/or Vertical 9:16)
+        // 2a. Stream Encoding (True-CFR integer clock + frame-counted aligned GOPs for 16:9 / 9:16)
         let mut shared_h_stream_pkt = None;
         if let Some(st) = streaming.as_mut() {
-            let (pts_100ns, duration_100ns) = match st.started_at {
-                None => {
-                    st.started_at = Some(Instant::now());
-                    (0, st.nominal_frame_dur_100ns)
-                }
-                Some(t0) => {
-                    let raw = (t0.elapsed().as_nanos() / 100) as i64;
-                    let pts = raw.max(st.last_pts_100ns + 50_000);
-                    let dur = (pts - st.last_pts_100ns).max(10_000);
-                    (pts, dur)
-                }
-            };
-            st.last_pts_100ns = pts_100ns;
+            let (pts_100ns, duration_100ns) = st.next_cfr_pts_and_dur();
+            let gop_idr = st.frame_index % st.gop_frames == 0;
+            let mut encoded_any = false;
 
             if let (Some(slot_h), Some(surf_h)) = (st.enc_h.as_mut(), h_surface) {
                 let reconnected = st.manager.take_keyframe_request(CanvasKind::Horizontal);
-                let idr_due = slot_h.last_idr_at.elapsed() >= st.keyframe_interval;
-                let force_idr = slot_h.force_idr_next || reconnected || idr_due;
-                if force_idr {
-                    slot_h.last_idr_at = Instant::now();
-                    slot_h.force_idr_next = false;
-                }
+                let force_idr = slot_h.force_idr_next || reconnected || gop_idr;
+                slot_h.force_idr_next = false;
                 match slot_h.encoder.encode_nv12_surface(
                     &gpu,
                     surf_h,
@@ -402,6 +395,7 @@ fn engine_thread_loop(
                     force_idr,
                 ) {
                     Ok(Some(pkt)) => {
+                        encoded_any = true;
                         st.manager.push_video(CanvasKind::Horizontal, &pkt);
                         shared_h_stream_pkt = Some(pkt);
                     }
@@ -416,12 +410,8 @@ fn engine_thread_loop(
 
             if let (Some(slot_v), Some(surf_v)) = (st.enc_v.as_mut(), v_surface) {
                 let reconnected = st.manager.take_keyframe_request(CanvasKind::Vertical);
-                let idr_due = slot_v.last_idr_at.elapsed() >= st.keyframe_interval;
-                let force_idr = slot_v.force_idr_next || reconnected || idr_due;
-                if force_idr {
-                    slot_v.last_idr_at = Instant::now();
-                    slot_v.force_idr_next = false;
-                }
+                let force_idr = slot_v.force_idr_next || reconnected || gop_idr;
+                slot_v.force_idr_next = false;
                 match slot_v.encoder.encode_nv12_surface(
                     &gpu,
                     surf_v,
@@ -430,6 +420,7 @@ fn engine_thread_loop(
                     force_idr,
                 ) {
                     Ok(Some(pkt)) => {
+                        encoded_any = true;
                         st.manager.push_video(CanvasKind::Vertical, &pkt);
                     }
                     Ok(None) => {}
@@ -439,6 +430,10 @@ fn engine_thread_loop(
                         slot_v.force_idr_next = true;
                     }
                 }
+            }
+
+            if encoded_any {
+                st.frame_index += 1;
             }
         }
 
@@ -601,6 +596,34 @@ fn stop_streaming_clean(
     mut streaming: ActiveStreaming,
     recording: Option<&mut ActiveRecording>,
 ) {
+    let final_stats = streaming.manager.stats();
+    let total_frames = streaming.frame_index;
+    let total_reconnects: u32 = final_stats
+        .destinations
+        .iter()
+        .map(|d| d.reconnect_attempts)
+        .sum();
+    info!(
+        elapsed_secs = format!("{:.1}", final_stats.elapsed_secs),
+        frames = total_frames,
+        total_kbps = final_stats.total_kbps,
+        dropped_frames = final_stats.total_dropped_frames,
+        reconnects = total_reconnects,
+        destinations = final_stats.total_count,
+        "Finished multistreaming session"
+    );
+    for d in &final_stats.destinations {
+        info!(
+            dest = %d.name,
+            canvas = ?d.canvas,
+            state = ?d.state,
+            bitrate_kbps = d.bitrate_kbps,
+            dropped_frames = d.dropped_frames,
+            reconnects = d.reconnect_attempts,
+            "Stream destination summary"
+        );
+    }
+
     audio_engine.detach_stream_tap();
     // If Eco recording was sharing the Horizontal stream encoder, seamlessly transfer ownership
     // of that live encoder into the recording so recording continues with 0 dropped frames!
@@ -681,7 +704,6 @@ fn start_streaming(
         let slot = StreamEncoderSlot {
             encoder,
             codec: actual_codec,
-            last_idr_at: Instant::now(),
             force_idr_next: true,
         };
         (Some(slot), Some(spec))
@@ -717,7 +739,6 @@ fn start_streaming(
         let slot = StreamEncoderSlot {
             encoder,
             codec: actual_codec,
-            last_idr_at: Instant::now(),
             force_idr_next: true,
         };
         (Some(slot), Some(spec))
@@ -748,14 +769,14 @@ fn start_streaming(
     let banner = format!("Directo ({layout_desc}) · conectando {dest_count} destino(s)...");
     info!(dest_count, layout_desc, "Started multistreaming pipeline");
 
+    let gop_frames = (fps as u64 * keyframe_secs as u64).max(1);
     let st = ActiveStreaming {
         manager,
         enc_h,
         enc_v,
-        started_at: None,
-        nominal_frame_dur_100ns: (10_000_000 / fps as i64).max(1),
-        last_pts_100ns: -1,
-        keyframe_interval: Duration::from_secs(keyframe_secs as u64),
+        fps,
+        frame_index: 0,
+        gop_frames,
     };
     Ok((st, banner))
 }
