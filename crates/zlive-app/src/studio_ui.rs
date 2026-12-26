@@ -1143,15 +1143,12 @@ impl StudioUiState {
                     } else if row_hovered {
                         theme::BG_HOVER
                     } else {
-                        theme::BG_ELEVATED
+                        Color32::TRANSPARENT
                     };
-                    let stroke = if is_active {
-                        Stroke::new(1.0, theme::BORDER_STRONG)
-                    } else {
-                        Stroke::new(1.0, theme::BORDER_SUBTLE)
-                    };
-                    ui.painter()
-                        .rect(row_rect, CornerRadius::same(6), bg_fill, stroke, StrokeKind::Inside);
+                    if bg_fill != Color32::TRANSPARENT {
+                        ui.painter()
+                            .rect_filled(row_rect, CornerRadius::same(6), bg_fill);
+                    }
                     if is_active {
                         let rail = Rect::from_min_max(
                             row_rect.left_top() + vec2(0.0, 5.0),
@@ -1564,15 +1561,12 @@ impl StudioUiState {
                     } else if row_hovered {
                         theme::BG_HOVER
                     } else {
-                        theme::BG_ELEVATED
+                        Color32::TRANSPARENT
                     };
-                    let stroke = if is_selected {
-                        Stroke::new(1.0, theme::BORDER_STRONG)
-                    } else {
-                        Stroke::new(1.0, theme::BORDER_SUBTLE)
-                    };
-                    ui.painter()
-                        .rect(row_rect, CornerRadius::same(6), bg_fill, stroke, StrokeKind::Inside);
+                    if bg_fill != Color32::TRANSPARENT {
+                        ui.painter()
+                            .rect_filled(row_rect, CornerRadius::same(6), bg_fill);
+                    }
                     if is_selected {
                         let rail = Rect::from_min_max(
                             row_rect.left_top() + vec2(0.0, 5.0),
@@ -2711,18 +2705,24 @@ impl StudioUiState {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 for dest in &mut config.destinations {
                     let rt = stream_stats.destination(&dest.id);
-                    let border_col = match rt.map(|r| r.state) {
-                        Some(DestinationConnectionState::Live) => theme::OK_GREEN,
-                        Some(DestinationConnectionState::Reconnecting) => theme::WARN_AMBER,
-                        Some(DestinationConnectionState::Error) => theme::LIVE_RED,
-                        _ => theme::BORDER_SUBTLE,
+                    let (row_fill, row_stroke) = match rt.map(|r| r.state) {
+                        Some(DestinationConnectionState::Live) => {
+                            (theme::BG_ELEVATED, Stroke::new(1.0, theme::OK_GREEN))
+                        }
+                        Some(DestinationConnectionState::Reconnecting) => {
+                            (theme::BG_ELEVATED, Stroke::new(1.0, theme::WARN_AMBER))
+                        }
+                        Some(DestinationConnectionState::Error) => {
+                            (theme::BG_ELEVATED, Stroke::new(1.0, theme::LIVE_RED))
+                        }
+                        _ => (Color32::TRANSPARENT, Stroke::NONE),
                     };
                     let [r, g, b] = dest.platform.accent_rgb();
                     let brand_col = Color32::from_rgb(r, g, b);
 
                     let frame_resp = egui::Frame::new()
-                        .fill(theme::BG_ELEVATED)
-                        .stroke(Stroke::new(1.0, border_col))
+                        .fill(row_fill)
+                        .stroke(row_stroke)
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::symmetric(10, 5))
                         .show(ui, |ui| {
