@@ -773,6 +773,7 @@ fn stop_streaming_clean(
             canvas = ?d.canvas,
             state = ?d.state,
             bitrate_kbps = d.bitrate_kbps,
+            rtt_ms = d.rtt_ms,
             dropped_frames = d.dropped_frames,
             reconnects = d.reconnect_attempts,
             "Stream destination summary"

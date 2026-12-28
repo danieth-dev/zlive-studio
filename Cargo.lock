@@ -3542,6 +3542,7 @@ dependencies = [
  "zlive-audio",
  "zlive-core",
  "zlive-encode",
+ "zlive-gpu",
 ]
 
 [[package]]

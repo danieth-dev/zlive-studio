@@ -944,9 +944,19 @@ impl StudioUiState {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
+                                                let rtt_s = if d.rtt_ms > 0 {
+                                                    format!(" · {} ms", d.rtt_ms)
+                                                } else {
+                                                    String::new()
+                                                };
+                                                let q_s = if d.queued_video_frames > 0 {
+                                                    format!(" · cola {}f", d.queued_video_frames)
+                                                } else {
+                                                    String::new()
+                                                };
                                                 ui.label(theme::mono(
                                                     format!(
-                                                        "{st_txt} · {} · {} drop",
+                                                        "{st_txt} · {}{rtt_s}{q_s} · {} drop",
                                                         format_kbps(d.bitrate_kbps),
                                                         d.dropped_frames
                                                     ),
@@ -2731,17 +2741,39 @@ impl StudioUiState {
                                                     None,
                                                 ),
                                                 DestinationConnectionState::Live => {
+                                                    let rtt_s = if live.rtt_ms > 0 {
+                                                        format!(" · {} ms", live.rtt_ms)
+                                                    } else {
+                                                        String::new()
+                                                    };
+                                                    let q_s = if live.queued_video_frames >= 3 {
+                                                        format!(" · cola {}f", live.queued_video_frames)
+                                                    } else {
+                                                        String::new()
+                                                    };
                                                     let drop_s = if live.dropped_frames > 0 {
                                                         format!(" · {} drop", live.dropped_frames)
                                                     } else {
                                                         String::new()
                                                     };
+                                                    let live_col = if live.rtt_ms >= 220
+                                                        || live.queued_video_frames >= 35
+                                                    {
+                                                        theme::LIVE_RED
+                                                    } else if live.rtt_ms >= 120
+                                                        || live.queued_video_frames >= 15
+                                                        || live.dropped_frames > 0
+                                                    {
+                                                        theme::WARN_AMBER
+                                                    } else {
+                                                        theme::OK_GREEN
+                                                    };
                                                     (
                                                         format!(
-                                                            "Vivo · {}{drop_s}",
+                                                            "Vivo · {}{rtt_s}{q_s}{drop_s}",
                                                             format_kbps(live.bitrate_kbps)
                                                         ),
-                                                        theme::OK_GREEN,
+                                                        live_col,
                                                         None,
                                                     )
                                                 }
@@ -6390,6 +6422,8 @@ mod ui_tests {
                     state: DestinationConnectionState::Live,
                     bitrate_kbps: if i == 0 { 6000 } else { 4500 },
                     dropped_frames: 0,
+                    rtt_ms: if i == 0 { 24 } else { 31 },
+                    queued_video_frames: 0,
                     uptime_secs: 862.0,
                     reconnect_attempts: 0,
                     next_retry_secs: 0.0,
@@ -6404,6 +6438,8 @@ mod ui_tests {
             total_count: 2,
             total_kbps: 10500,
             total_dropped_frames: 0,
+            max_rtt_ms: 31,
+            max_queued_video_frames: 0,
             destinations: dests,
         };
 

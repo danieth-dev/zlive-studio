@@ -1,4 +1,8 @@
+use std::net::TcpStream;
+use std::os::windows::io::AsRawSocket;
+
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::Networking::WinSock::{SO_SNDBUF, SOCKET, SOL_SOCKET, setsockopt};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
@@ -31,6 +35,22 @@ pub fn set_current_thread_background_priority() {
     // SAFETY: Standard Win32 call operating strictly on the calling thread's pseudo-handle.
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// Bounds a TCP socket's kernel send buffer (`SO_SNDBUF`) so Windows TCP autotuning cannot
+/// silently accumulate multiple seconds of outgoing video ("bufferbloat") during uplink hiccups.
+pub fn set_tcp_send_buffer_size(stream: &TcpStream, bytes: usize) {
+    let val = (bytes.clamp(16 * 1024, 4 * 1024 * 1024)) as i32;
+    let raw = stream.as_raw_socket() as usize;
+    // SAFETY: `stream` owns a valid WinSock handle; `val` is a 4-byte `c_int` matching `SO_SNDBUF`.
+    unsafe {
+        let _ = setsockopt(
+            SOCKET(raw),
+            SOL_SOCKET,
+            SO_SNDBUF,
+            Some(&val.to_ne_bytes()),
+        );
     }
 }
 

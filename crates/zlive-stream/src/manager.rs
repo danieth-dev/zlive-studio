@@ -16,10 +16,11 @@ use crate::flv::{
 use crate::rtmp::{PublishMetadata, RtmpClient};
 use crate::url::ParsedRtmpUrl;
 
-/// Maximum queued video frames per destination before GOP-aware backpressure drops frames (~3s @ 60fps).
-const MAX_VIDEO_QUEUE: usize = 180;
-/// Maximum queued audio frames per destination (~4s @ 48 kHz AAC).
-const MAX_AUDIO_QUEUE: usize = 200;
+/// Maximum queued video frames per destination before GOP-aware backpressure drops frames (1.0s @ 60fps).
+/// Keeps live stream latency tightly bounded without accumulating silent delay on uplink hiccups.
+const MAX_VIDEO_QUEUE: usize = 60;
+/// Maximum queued audio frames per destination (~1.28s @ 48 kHz AAC).
+const MAX_AUDIO_QUEUE: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DestinationConnectionState {
@@ -38,6 +39,8 @@ pub struct DestinationRuntimeStats {
     pub state: DestinationConnectionState,
     pub bitrate_kbps: u32,
     pub dropped_frames: u64,
+    pub rtt_ms: u32,
+    pub queued_video_frames: u32,
     pub uptime_secs: f32,
     pub reconnect_attempts: u32,
     pub next_retry_secs: f32,
@@ -50,6 +53,8 @@ pub struct StreamStats {
     pub elapsed_secs: f32,
     pub total_kbps: u32,
     pub total_dropped_frames: u64,
+    pub max_rtt_ms: u32,
+    pub max_queued_video_frames: u32,
     pub live_count: usize,
     pub total_count: usize,
     pub destinations: Vec<DestinationRuntimeStats>,
@@ -231,6 +236,13 @@ impl PacketQueue {
         Some(pkt)
     }
 
+    fn queued_video_frames(&self) -> u32 {
+        self.inner
+            .lock()
+            .map(|q| q.video_count as u32)
+            .unwrap_or(0)
+    }
+
     fn close(&self) {
         if let Ok(mut q) = self.inner.lock() {
             q.closed = true;
@@ -246,6 +258,8 @@ struct SharedDestState {
     state: Mutex<DestinationConnectionState>,
     bitrate_kbps: AtomicU32,
     dropped_frames: AtomicU64,
+    rtt_ms: AtomicU32,
+    queued_video_frames: AtomicU32,
     reconnect_attempts: AtomicU32,
     connected_at: Mutex<Option<Instant>>,
     retry_at: Mutex<Option<Instant>>,
@@ -258,6 +272,8 @@ impl SharedDestState {
             state: Mutex::new(initial),
             bitrate_kbps: AtomicU32::new(0),
             dropped_frames: AtomicU64::new(0),
+            rtt_ms: AtomicU32::new(0),
+            queued_video_frames: AtomicU32::new(0),
             reconnect_attempts: AtomicU32::new(0),
             connected_at: Mutex::new(None),
             retry_at: Mutex::new(None),
@@ -281,6 +297,8 @@ impl SharedDestState {
                 *g = None;
             }
             self.bitrate_kbps.store(0, Ordering::Relaxed);
+            self.rtt_ms.store(0, Ordering::Relaxed);
+            self.queued_video_frames.store(0, Ordering::Relaxed);
         }
     }
 
@@ -324,6 +342,8 @@ impl SharedDestState {
             state,
             bitrate_kbps: self.bitrate_kbps.load(Ordering::Relaxed),
             dropped_frames: self.dropped_frames.load(Ordering::Relaxed),
+            rtt_ms: self.rtt_ms.load(Ordering::Relaxed),
+            queued_video_frames: self.queued_video_frames.load(Ordering::Relaxed),
             uptime_secs,
             reconnect_attempts: self.reconnect_attempts.load(Ordering::Relaxed),
             next_retry_secs,
@@ -549,12 +569,16 @@ impl MultistreamManager {
         let mut dests = Vec::with_capacity(self.workers.len());
         let mut total_kbps = 0u32;
         let mut total_dropped = 0u64;
+        let mut max_rtt_ms = 0u32;
+        let mut max_queued_video_frames = 0u32;
         let mut live_count = 0usize;
 
         for w in &self.workers {
             let st = w.shared.snapshot(&w.id, &w.name, w.canvas);
             total_kbps = total_kbps.saturating_add(st.bitrate_kbps);
             total_dropped = total_dropped.saturating_add(st.dropped_frames);
+            max_rtt_ms = max_rtt_ms.max(st.rtt_ms);
+            max_queued_video_frames = max_queued_video_frames.max(st.queued_video_frames);
             if st.state == DestinationConnectionState::Live {
                 live_count += 1;
             }
@@ -566,6 +590,8 @@ impl MultistreamManager {
             elapsed_secs: self.started_at.elapsed().as_secs_f32(),
             total_kbps,
             total_dropped_frames: total_dropped,
+            max_rtt_ms,
+            max_queued_video_frames,
             live_count,
             total_count: self.workers.len(),
             destinations: dests,
@@ -705,14 +731,25 @@ fn run_live_session(
     let mut sent_audio_seq = false;
     let mut base_ts_ms: Option<u32> = None;
     let mut last_poll = Instant::now();
+    let mut last_ping = Instant::now();
     let mut bitrate_window: VecDeque<(Instant, usize)> = VecDeque::with_capacity(256);
     let mut window_bytes = 0usize;
     let mut last_bitrate_publish = Instant::now();
 
+    shared.rtt_ms.store(client.rtt_ms(), Ordering::Relaxed);
+
     while !stop.load(Ordering::Relaxed) {
         if last_poll.elapsed() >= Duration::from_millis(100) {
             client.poll_control_messages()?;
+            shared.rtt_ms.store(client.rtt_ms(), Ordering::Relaxed);
+            shared
+                .queued_video_frames
+                .store(queue.queued_video_frames(), Ordering::Relaxed);
             last_poll = Instant::now();
+        }
+        if last_ping.elapsed() >= Duration::from_secs(5) {
+            let _ = client.send_ping_request();
+            last_ping = Instant::now();
         }
 
         let Some(pkt) = queue.pop_wait(Duration::from_millis(30)) else {
@@ -783,6 +820,10 @@ fn run_live_session(
                     .unwrap_or(1.0);
                 let kbps = ((window_bytes as f64 * 8.0) / 1000.0 / span_secs).round() as u32;
                 shared.bitrate_kbps.store(kbps, Ordering::Relaxed);
+                shared.rtt_ms.store(client.rtt_ms(), Ordering::Relaxed);
+                shared
+                    .queued_video_frames
+                    .store(queue.queued_video_frames(), Ordering::Relaxed);
                 last_bitrate_publish = now;
             }
         }
@@ -868,6 +909,10 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(mgr.stats().live_count, 2, "both 16:9 and 9:16 must connect");
+        assert!(
+            mgr.stats().max_rtt_ms >= 1,
+            "RTMP handshake must report live RTT in ms"
+        );
 
         // Push 10 video frames on each canvas + 5 audio frames
         for i in 0..10i64 {

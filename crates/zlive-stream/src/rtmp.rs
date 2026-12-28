@@ -146,6 +146,9 @@ pub struct RtmpClient {
     last_ack_sent: u32,
     inbound_chunks: HashMap<u32, InboundChunkState>,
     write_scratch: Vec<u8>,
+    rtt_ms: u32,
+    pending_ping: Option<(u32, std::time::Instant)>,
+    ping_seq: u32,
 }
 
 impl RtmpClient {
@@ -183,6 +186,8 @@ impl RtmpClient {
         })?;
 
         let _ = tcp.set_nodelay(true);
+        // Cap kernel TCP send buffer at 256 KiB (~320 ms @ 6.4 Mbps) to prevent silent bufferbloat.
+        zlive_gpu::set_tcp_send_buffer_size(&tcp, 256 * 1024);
         let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
         let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
 
@@ -208,11 +213,32 @@ impl RtmpClient {
             last_ack_sent: 0,
             inbound_chunks: HashMap::new(),
             write_scratch: Vec::with_capacity(64 * 1024),
+            rtt_ms: 0,
+            pending_ping: None,
+            ping_seq: 1,
         };
 
         client.perform_handshake()?;
         client.negotiate_publish(url, meta)?;
         Ok(client)
+    }
+
+    /// Latest measured RTMP round-trip latency in milliseconds (from handshake & PingResponse).
+    pub fn rtt_ms(&self) -> u32 {
+        self.rtt_ms
+    }
+
+    /// Sends an RTMP User Control `PingRequest` (event type 6) to measure live ingest RTT.
+    pub fn send_ping_request(&mut self) -> Result<()> {
+        let token = self.ping_seq;
+        self.ping_seq = self.ping_seq.wrapping_add(1).max(1);
+        let mut payload = [0u8; 6];
+        payload[0..2].copy_from_slice(&6u16.to_be_bytes()); // EventType 6 = PingRequest
+        payload[2..6].copy_from_slice(&token.to_be_bytes());
+        self.write_message(CSID_PROTOCOL, 0, MSG_USER_CONTROL, 0, &payload)?;
+        self.transport.flush()?;
+        self.pending_ping = Some((token, std::time::Instant::now()));
+        Ok(())
     }
 
     /// Performs a full TCP/TLS + RTMP handshake + `publish` negotiation against `url`,
@@ -241,6 +267,7 @@ impl RtmpClient {
             *b = (state & 0xFF) as u8;
         }
 
+        let hs_start = std::time::Instant::now();
         self.transport
             .write_all(&c0c1)
             .context("Error enviando C0/C1 RTMP")?;
@@ -265,6 +292,7 @@ impl RtmpClient {
         self.transport
             .read_exact(&mut s2)
             .context("Error leyendo S2 RTMP")?;
+        self.rtt_ms = (hs_start.elapsed().as_millis() as u32).clamp(1, 9999);
 
         // Echo S1 as C2 per RTMP 1.0 specification.
         self.transport
@@ -891,6 +919,21 @@ impl RtmpClient {
                         // PingRequest -> immediately answer PingResponse!
                         let ts = [payload[2], payload[3], payload[4], payload[5]];
                         self.send_ping_response(ts)?;
+                    } else if event_type == 7
+                        && let Some((expected, sent_at)) = self.pending_ping
+                    {
+                        let echoed = u32::from_be_bytes([
+                            payload[2], payload[3], payload[4], payload[5],
+                        ]);
+                        if echoed == expected {
+                            let sample = (sent_at.elapsed().as_millis() as u32).clamp(1, 9999);
+                            self.rtt_ms = if self.rtt_ms == 0 {
+                                sample
+                            } else {
+                                (self.rtt_ms * 3 + sample) / 4
+                            };
+                            self.pending_ping = None;
+                        }
                     }
                 }
                 Ok(true)

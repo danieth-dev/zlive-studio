@@ -589,6 +589,8 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                         state: zlive_stream::DestinationConnectionState::Live,
                         bitrate_kbps: if i == 0 { 6000 } else { 4500 },
                         dropped_frames: 0,
+                        rtt_ms: if i == 0 { 24 } else { 31 },
+                        queued_video_frames: 0,
                         uptime_secs: 862.0,
                         reconnect_attempts: 0,
                         next_retry_secs: 0.0,
@@ -610,6 +612,8 @@ fn run_selftest(mode: SelftestMode) -> Result<()> {
                 total_count: 2,
                 total_kbps: 10500,
                 total_dropped_frames: 0,
+                max_rtt_ms: 31,
+                max_queued_video_frames: 0,
                 destinations: live_dests,
             };
             let live_telem = zlive_core::EngineTelemetry {

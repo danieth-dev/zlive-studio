@@ -15,5 +15,5 @@ pub use hotkeys::{GlobalHotkeyManager, play_hotkey_cue};
 pub use nv12::{Nv12Converter, Nv12Surface};
 pub use platform::{
     SingleInstanceGuard, attach_parent_console, set_current_thread_background_priority,
-    set_current_thread_high_priority,
+    set_current_thread_high_priority, set_tcp_send_buffer_size,
 };

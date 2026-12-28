@@ -33,10 +33,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::VT_BLOB;
 use windows_core::{HRESULT, Interface, PCWSTR, implement, w};
 
-use crate::aac::{AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
+use crate::aac::{AAC_FRAME_SAMPLES, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 
-/// Maximum buffered audio per channel (~160 ms stereo @ 48 kHz) to guarantee tight A/V sync.
-const MAX_RING_SAMPLES: usize = (AUDIO_SAMPLE_RATE as usize * AUDIO_CHANNELS as usize) / 6;
+/// Maximum buffered audio per channel (3 AAC blocks = 64.0 ms stereo @ 48 kHz) to guarantee
+/// tight voice/video sync without allowing WASAPI clock drift to accumulate latency.
+const MAX_RING_SAMPLES: usize = AAC_FRAME_SAMPLES * AUDIO_CHANNELS as usize * 3;
 
 #[derive(Debug, Clone)]
 pub enum CaptureTarget {
@@ -53,14 +54,21 @@ pub struct SampleRing {
 
 impl SampleRing {
     pub fn push_interleaved(&self, samples: &[f32]) {
+        let cap = MAX_RING_SAMPLES & !1;
+        let tail = if samples.len() > cap {
+            let start = (samples.len() - cap) & !1;
+            &samples[start..]
+        } else {
+            samples
+        };
         if let Ok(mut guard) = self.inner.lock() {
-            if guard.len() + samples.len() > MAX_RING_SAMPLES {
-                let overflow = (guard.len() + samples.len()).saturating_sub(MAX_RING_SAMPLES);
+            if guard.len() + tail.len() > cap {
+                let overflow = (guard.len() + tail.len()).saturating_sub(cap);
                 let drop_count = (overflow + 1) & !1; // Keep L/R stereo alignment!
                 let drain_n = drop_count.min(guard.len());
                 guard.drain(..drain_n);
             }
-            guard.extend(samples.iter().copied());
+            guard.extend(tail.iter().copied());
         }
     }
 
@@ -468,4 +476,33 @@ fn resolve_live_pid(pid_hint: u32, exe_name: &str) -> Option<u32> {
         .into_iter()
         .find(|a| a.exe_name.eq_ignore_ascii_case(exe_name))
         .map(|a| a.pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_ring_caps_latency_at_64ms_and_preserves_stereo_alignment() {
+        let ring = SampleRing::default();
+        assert_eq!(MAX_RING_SAMPLES, AAC_FRAME_SAMPLES * 2 * 3);
+
+        // Push 200 ms of interleaved stereo audio -> ring must trim to 64 ms keeping L/R pairs aligned.
+        let mut input = Vec::with_capacity(MAX_RING_SAMPLES * 4);
+        for i in 0..(MAX_RING_SAMPLES * 2) {
+            input.push(1.0); // L
+            input.push(-1.0); // R
+            let _ = i;
+        }
+        ring.push_interleaved(&input);
+
+        let mut drained = vec![0.0f32; MAX_RING_SAMPLES + 128];
+        ring.pop_into(&mut drained);
+        // First MAX_RING_SAMPLES must be alternating (1.0, -1.0); remainder zero-filled.
+        assert_eq!(drained[0], 1.0);
+        assert_eq!(drained[1], -1.0);
+        assert_eq!(drained[MAX_RING_SAMPLES - 2], 1.0);
+        assert_eq!(drained[MAX_RING_SAMPLES - 1], -1.0);
+        assert_eq!(drained[MAX_RING_SAMPLES], 0.0);
+    }
 }
