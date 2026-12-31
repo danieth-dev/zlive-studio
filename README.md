@@ -86,7 +86,7 @@ También puedes validar el compositor, grabación, stream y UI directamente desd
 
 ## Apoyar el proyecto
 
-Si ZLive Studio te resulta útil, puedes apoyar su desarrollo en [Ko-fi](https://ko-fi.com/danieth). Si no puedes donar, también ayudas muchísimo siguiéndome en [Instagram](https://www.instagram.com/daniethperez/).
+Si ZLive Studio te resulta útil, puedes apoyar su desarrollo en [Ko-fi](https://ko-fi.com/danieth). Si no puedes donar, puedes apoyarme siguiéndome :D en [Instagram](https://www.instagram.com/daniethperez/).
 
 ## Licencia
 

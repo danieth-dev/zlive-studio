@@ -311,7 +311,7 @@ impl StudioUiState {
                                                 ));
                                                 ui.label(
                                                     RichText::new(
-                                                        "Si no puedes donar, puedes ayudar siguiéndome.",
+                                                        "Si no puedes donar, puedes apoyarme siguiéndome :D",
                                                     )
                                                     .size(11.0)
                                                     .color(theme::TEXT_MUTED),
