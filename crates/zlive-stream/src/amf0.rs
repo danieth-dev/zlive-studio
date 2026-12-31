@@ -118,9 +118,7 @@ fn decode_value(data: &[u8], pos: &mut usize, depth: usize) -> Result<Amf0Value>
     match marker {
         0x00 => {
             let bytes = read_slice(data, pos, 8)?;
-            Ok(Amf0Value::Number(f64::from_be_bytes(
-                bytes.try_into().unwrap(),
-            )))
+            Ok(Amf0Value::Number(f64::from_be_bytes(bytes.try_into()?)))
         }
         0x01 => Ok(Amf0Value::Boolean(read_u8(data, pos)? != 0)),
         0x02 => {
@@ -153,9 +151,7 @@ fn decode_value(data: &[u8], pos: &mut usize, depth: usize) -> Result<Amf0Value>
             // AMF0 Date: f64 ms + i16 tz offset
             let bytes = read_slice(data, pos, 8)?;
             let _tz = read_u16(data, pos)?;
-            Ok(Amf0Value::Number(f64::from_be_bytes(
-                bytes.try_into().unwrap(),
-            )))
+            Ok(Amf0Value::Number(f64::from_be_bytes(bytes.try_into()?)))
         }
         0x0C => {
             let len = read_u32(data, pos)? as usize;

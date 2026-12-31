@@ -12,3 +12,6 @@ zlive-audio = { path = "../zlive-audio" }
 zlive-core = { path = "../zlive-core" }
 zlive-encode = { path = "../zlive-encode" }
 zlive-gpu = { path = "../zlive-gpu" }
+
+[lints]
+workspace = true

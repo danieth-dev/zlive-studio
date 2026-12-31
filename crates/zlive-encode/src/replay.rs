@@ -454,7 +454,7 @@ mod tests {
                 dts_100ns: dts,
                 duration_100ns: frame_dur,
                 is_keyframe: is_idr,
-                annex_b: if is_idr { fake_h264_idr() } else { fake_h264_p() },
+                annex_b: Arc::from(if is_idr { fake_h264_idr() } else { fake_h264_p() }),
             });
             if i % 2 == 0 {
                 for trk in 0..4 {

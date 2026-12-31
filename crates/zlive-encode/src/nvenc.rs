@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::{NonNull, null_mut};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use libloading::{Library, Symbol};
@@ -11,7 +12,7 @@ use windows::core::Interface;
 use zlive_core::VideoCodec;
 use zlive_gpu::{GpuContext, Nv12Surface};
 
-use crate::{EncodedVideoPacket, RateControlMode, VideoEncoderConfig};
+use crate::{EncodeError, EncodedVideoPacket, RateControlMode, VideoEncoderConfig};
 
 const SURFACE_POOL_LEN: usize = 4;
 
@@ -377,11 +378,13 @@ impl NvencDx11Encoder {
                 }
 
                 let size = lock_bs.bitstreamSizeInBytes as usize;
-                let annex_b = if size > 0 && !lock_bs.bitstreamBufferPtr.is_null() {
-                    std::slice::from_raw_parts(lock_bs.bitstreamBufferPtr.cast::<u8>(), size)
-                        .to_vec()
+                let annex_b: Arc<[u8]> = if size > 0 && !lock_bs.bitstreamBufferPtr.is_null() {
+                    Arc::from(std::slice::from_raw_parts(
+                        lock_bs.bitstreamBufferPtr.cast::<u8>(),
+                        size,
+                    ))
                 } else {
-                    Vec::new()
+                    Arc::from([])
                 };
                 let is_keyframe = matches!(
                     lock_bs.pictureType,
@@ -537,7 +540,7 @@ fn check_nvenc(
     encoder: *mut c_void,
     fns: &NV_ENCODE_API_FUNCTION_LIST,
     op: &str,
-) -> Result<()> {
+) -> std::result::Result<(), EncodeError> {
     if status == NV_ENC_SUCCESS {
         return Ok(());
     }
@@ -556,11 +559,17 @@ fn check_nvenc(
     } else {
         String::new()
     };
-    if detail.is_empty() {
-        Err(anyhow!("{op} failed with NVENC status {status:?}"))
-    } else {
-        Err(anyhow!("{op} failed ({status:?}): {detail}"))
+    let status_str = format!("{op}: {status:?}");
+    if status == NV_ENC_ERR_OUT_OF_MEMORY || status == NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY {
+        return Err(EncodeError::NvencOutOfSessions { detail });
     }
+    if status == NV_ENC_ERR_DEVICE_NOT_EXIST {
+        return Err(EncodeError::DeviceLost { detail });
+    }
+    Err(EncodeError::NvencUnavailable {
+        status: status_str,
+        detail,
+    })
 }
 
 #[cfg(test)]

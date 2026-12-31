@@ -13,3 +13,6 @@ tracing.workspace = true
 tungstenite.workspace = true
 ureq.workspace = true
 zlive-core = { path = "../zlive-core" }
+
+[lints]
+workspace = true

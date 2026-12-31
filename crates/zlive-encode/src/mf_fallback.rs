@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use windows::Win32::Graphics::Direct3D11::{
@@ -204,7 +205,8 @@ impl MfH264Encoder {
                         let mut ptr = std::ptr::null_mut::<u8>();
                         let mut len = 0u32;
                         contig.Lock(&mut ptr, None, Some(&mut len))?;
-                        let annex_b = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+                        let annex_b: Arc<[u8]> =
+                            Arc::from(std::slice::from_raw_parts(ptr, len as usize));
                         contig.Unlock()?;
                         let is_keyframe = s
                             .GetUINT32(&MFSampleExtension_CleanPoint)

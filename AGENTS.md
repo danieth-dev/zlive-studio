@@ -8,7 +8,7 @@
 - `crates/zlive-encode`: NVENC DX11, fallback Media Foundation, muxer `fMP4` y replay.
 - `crates/zlive-stream`: RTMP/RTMPS/Enhanced RTMP, multistream y `mock_server`.
 - `crates/zlive-mcp`: servidor MCP local (`McpStateSnapshot`, acciones seguras de escenas/audio/replay y logs; `#![forbid(unsafe_code)]`, sin `stream_key`).
-- `crates/zlive-app`: binario desktop y UI (`main.rs`, `engine.rs`, `studio_ui/`, `canvas_view.rs`, `dock.rs`, `theme.rs`).
+- `crates/zlive-app`: binario desktop y UI (`main.rs`, `engine.rs`, `engine_outputs.rs`, `studio_ui/`, `canvas_view.rs`, `dock.rs`, `theme.rs`).
 
 ## Comandos
 - Iteración rápida (preferida): `cargo check -p <crate>` y `cargo test -p <crate> <filtro>`
@@ -21,3 +21,5 @@
 - Pipeline Windows 11 nativo: WGC zero-copy + D3D11 + NVENC DX11. Cero CUDA y cero hooks anti-cheat/inyección DLL.
 - Nunca borrar `%APPDATA%\ZLive\ZLive\config\studio.json` ni imprimir/loguear `stream_key`.
 - Para cambios de UI en `zlive-app`: seguir `.agents/rules/zlive-design.md` y consultar `DESIGN.md` solo por la sección afectada (usar la skill `zlive-design` en cambios visuales grandes).
+- Hot paths (audio / compositor 60 Hz): cero locks bloqueantes ni allocs en el loop (usar snapshots `Arc` inmutables o SPSC lock-free).
+- FFI Win32 e hilos: todo handle/mutex en wrapper RAII con `Drop`; todo `thread::spawn` con `JoinHandle` unido en `Drop` (sin polling con `thread::sleep`).

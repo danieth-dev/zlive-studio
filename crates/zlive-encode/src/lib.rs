@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 pub mod fmp4;
 pub mod mf_fallback;
 pub mod nalu;
@@ -11,8 +12,57 @@ pub use recorder::{RecordingStats, RecordingWriter, next_recording_path};
 pub use replay::{ReplayBufferStats, ReplayBufferWriter, next_clip_path};
 pub use zlive_core::VideoCodec;
 
+use std::fmt;
+use std::sync::Arc;
+
 use anyhow::Result;
 use zlive_gpu::{GpuContext, Nv12Surface};
+
+/// Typed hardware/software encoder error allowing callers to distinguish recoverable
+/// GPU session limits or device-lost events from generic I/O or initialization failures.
+#[derive(Debug)]
+pub enum EncodeError {
+    NvencOutOfSessions { detail: String },
+    DeviceLost { detail: String },
+    NvencUnavailable { status: String, detail: String },
+    Other(anyhow::Error),
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NvencOutOfSessions { detail } => {
+                write!(f, "NVENC session limit or memory exhausted: {detail}")
+            }
+            Self::DeviceLost { detail } => {
+                write!(f, "D3D11/NVENC device lost: {detail}")
+            }
+            Self::NvencUnavailable { status, detail } => {
+                if detail.is_empty() {
+                    write!(f, "NVENC error ({status})")
+                } else {
+                    write!(f, "NVENC error ({status}): {detail}")
+                }
+            }
+            Self::Other(err) => write!(f, "{err:#}"),
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(err) => Some(err.as_ref()),
+            _ => None,
+        }
+    }
+}
+
+impl From<anyhow::Error> for EncodeError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Other(err)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateControlMode {
@@ -37,8 +87,8 @@ pub struct EncodedVideoPacket {
     pub dts_100ns: i64,
     pub duration_100ns: i64,
     pub is_keyframe: bool,
-    /// Annex-B bitstream from NVENC/MFT.
-    pub annex_b: Vec<u8>,
+    /// Annex-B bitstream from NVENC/MFT (shared zero-copy across recording/replay).
+    pub annex_b: Arc<[u8]>,
 }
 
 /// Unified hardware video encoder preferring zero-CUDA Direct3D 11 NVENC on NVIDIA GPUs
@@ -49,7 +99,7 @@ pub enum HardwareVideoEncoder {
 }
 
 impl HardwareVideoEncoder {
-    pub fn new(gpu: &GpuContext, cfg: &VideoEncoderConfig) -> Result<Self> {
+    pub fn new(gpu: &GpuContext, cfg: &VideoEncoderConfig) -> std::result::Result<Self, EncodeError> {
         match NvencDx11Encoder::new(gpu, cfg) {
             Ok(enc) => Ok(Self::Nvenc(Box::new(enc))),
             Err(nv_err) => {

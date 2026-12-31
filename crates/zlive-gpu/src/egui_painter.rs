@@ -543,7 +543,12 @@ impl EguiD3D11Painter {
             return;
         }
 
-        let rgba = color_image.as_raw();
+        let rgba_owned: Vec<u8> = color_image
+            .pixels()
+            .iter()
+            .flat_map(|c| c.to_array())
+            .collect();
+        let rgba = rgba_owned.as_slice();
         let nearest = delta.options.magnification == TextureFilter::Nearest;
         let repeat = delta.options.wrap_mode == TextureWrapMode::Repeat;
 

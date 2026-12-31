@@ -82,26 +82,28 @@ fn open_read_mapping(name: &str, bytes: usize) -> Option<(OwnedHandle, MappedVie
     }
 }
 
-fn lock_named_mutex(name: &str, timeout_ms: u32) -> Option<OwnedHandle> {
+struct NamedMutexGuard(OwnedHandle);
+
+impl Drop for NamedMutexGuard {
+    fn drop(&mut self) {
+        // SAFETY: Mutex was acquired by `lock_named_mutex`.
+        unsafe {
+            let _ = ReleaseMutex(self.0.0);
+        }
+    }
+}
+
+fn lock_named_mutex(name: &str, timeout_ms: u32) -> Option<NamedMutexGuard> {
     let wname = HSTRING::from(name);
     // SAFETY: Open existing Win32 named mutex for synchronization (`SYNCHRONIZE` = 0x0010_0000).
     unsafe {
         let h = OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, &wname).ok()?;
         let wait = WaitForSingleObject(h, timeout_ms);
         if wait == WAIT_OBJECT_0 {
-            Some(OwnedHandle(h))
+            Some(NamedMutexGuard(OwnedHandle(h)))
         } else {
             let _ = CloseHandle(h);
             None
-        }
-    }
-}
-
-fn release_named_mutex(handle: Option<OwnedHandle>) {
-    if let Some(h) = handle {
-        // SAFETY: Mutex was acquired by lock_named_mutex.
-        unsafe {
-            let _ = ReleaseMutex(h.0);
         }
     }
 }
@@ -113,7 +115,7 @@ pub fn enumerate_spout_senders() -> Vec<String> {
         return Vec::new();
     };
 
-    let list_mutex = lock_named_mutex(SPOUT_SENDER_NAMES_MUTEX, 5);
+    let _list_mutex = lock_named_mutex(SPOUT_SENDER_NAMES_MUTEX, 5);
     // SAFETY: Mapped view has at least `total_bytes` readable bytes when MapViewOfFile succeeds
     // with `dwNumberOfBytesToMap = total_bytes` (or if smaller, Windows fails MapViewOfFile).
     let buf = unsafe { std::slice::from_raw_parts(view.0.Value.cast::<u8>(), total_bytes) };
@@ -131,11 +133,12 @@ pub fn enumerate_spout_senders() -> Vec<String> {
             }
         }
     }
-    release_named_mutex(list_mutex);
     names
 }
 
 fn read_sender_info(sender_name: &str) -> Option<SpoutSharedTextureInfo> {
+    let mutex_name = format!("{sender_name}_mutex");
+    let _sender_mutex = lock_named_mutex(&mutex_name, 2);
     let (_h, view) = open_read_mapping(sender_name, size_of::<SpoutSharedTextureInfo>())?;
     // SAFETY: Mapped view covers `size_of::<SpoutSharedTextureInfo>()` bytes.
     let info = unsafe { ptr::read_unaligned(view.0.Value.cast::<SpoutSharedTextureInfo>()) };
@@ -313,12 +316,11 @@ impl SpoutReceiver {
             }
         } else {
             let sync_name = format!("{}_SpoutSync", self.sender_name);
-            let named_mutex = lock_named_mutex(&sync_name, 2);
+            let _named_mutex = lock_named_mutex(&sync_name, 2);
             // SAFETY: Copy GPU-to-GPU from shared Spout2 texture to local SRV texture.
             unsafe {
                 gpu.context().CopyResource(local, shared);
             }
-            release_named_mutex(named_mutex);
         }
         true
     }

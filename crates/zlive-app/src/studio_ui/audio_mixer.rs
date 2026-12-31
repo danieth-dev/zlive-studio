@@ -191,24 +191,21 @@ impl StudioUiState {
                                             );
                                             if self.renaming_audio_id.as_deref() == Some(ch.id.as_str()) {
                                                 let edit_w = (ui.available_width() - 18.0).max(56.0);
-                                                let mut resp_opt = None;
-                                                egui::Frame::new()
+                                                let resp = egui::Frame::new()
                                                     .fill(theme::ACCENT_SOFT)
                                                     .stroke(Stroke::NONE)
                                                     .corner_radius(CornerRadius::same(4))
                                                     .inner_margin(Margin::symmetric(5, 2))
                                                     .show(ui, |ui| {
-                                                        resp_opt = Some(
-                                                            ui.add(
-                                                                egui::TextEdit::singleline(
-                                                                    &mut self.rename_buffer,
-                                                                )
-                                                                .frame(egui::Frame::NONE)
-                                                                .desired_width(edit_w),
-                                                            ),
-                                                        );
-                                                    });
-                                                let resp = resp_opt.unwrap();
+                                                        ui.add(
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.rename_buffer,
+                                                            )
+                                                            .frame(egui::Frame::NONE)
+                                                            .desired_width(edit_w),
+                                                        )
+                                                    })
+                                                    .inner;
                                                 if self.rename_needs_focus {
                                                     resp.request_focus();
                                                     self.rename_needs_focus = false;
@@ -829,24 +826,21 @@ impl StudioUiState {
                                     },
                                 );
                                 if self.renaming_audio_id.as_deref() == Some(ch.id.as_str()) {
-                                    let mut resp_opt = None;
-                                    egui::Frame::new()
+                                    let resp = egui::Frame::new()
                                         .fill(theme::ACCENT_SOFT)
                                         .stroke(Stroke::NONE)
                                         .corner_radius(CornerRadius::same(4))
                                         .inner_margin(Margin::symmetric(6, 2))
                                         .show(ui, |ui| {
-                                            resp_opt = Some(
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut self.rename_buffer,
-                                                    )
-                                                    .frame(egui::Frame::NONE)
-                                                    .desired_width(140.0),
-                                                ),
-                                            );
-                                        });
-                                    let resp = resp_opt.unwrap();
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.rename_buffer,
+                                                )
+                                                .frame(egui::Frame::NONE)
+                                                .desired_width(140.0),
+                                            )
+                                        })
+                                        .inner;
                                     if self.rename_needs_focus {
                                         resp.request_focus();
                                         self.rename_needs_focus = false;

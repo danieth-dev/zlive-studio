@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -114,12 +114,24 @@ struct ActiveStreamTap {
     tx: mpsc::SyncSender<EncodedAudioPacket>,
 }
 
+struct MixerThreadContext {
+    configs: Arc<RwLock<Arc<Vec<AudioChannelConfig>>>>,
+    config_version: Arc<AtomicU64>,
+    meters: Arc<RwLock<HashMap<String, Arc<AtomicMeter>>>>,
+    pending_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
+    pending_replay_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
+    pending_stream_tap: Arc<Mutex<Option<Option<AudioStreamTap>>>>,
+    tts_queue: TtsPlaybackQueue,
+    stop: Arc<AtomicBool>,
+}
+
 /// Real-time 48 kHz multi-bus audio engine mixing Microphone, System Loopback, and
 /// WASAPI Per-Application Process Loopback channels into live VU meters + up to 4 independent
 /// AAC tracks for crash-safe multi-track MP4 gameplay recording + an independent live stream bus.
 pub struct AudioEngine {
     stop: Arc<AtomicBool>,
-    configs: Arc<RwLock<Vec<AudioChannelConfig>>>,
+    configs: Arc<RwLock<Arc<Vec<AudioChannelConfig>>>>,
+    config_version: Arc<AtomicU64>,
     meters: Arc<RwLock<HashMap<String, Arc<AtomicMeter>>>>,
     pending_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
     pending_replay_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
@@ -131,39 +143,36 @@ pub struct AudioEngine {
 impl AudioEngine {
     pub fn start(initial_channels: Vec<AudioChannelConfig>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let configs = Arc::new(RwLock::new(initial_channels));
+        let configs = Arc::new(RwLock::new(Arc::new(initial_channels)));
+        let config_version = Arc::new(AtomicU64::new(1));
         let meters = Arc::new(RwLock::new(HashMap::new()));
         let pending_tap = Arc::new(Mutex::new(None));
         let pending_replay_tap = Arc::new(Mutex::new(None));
         let pending_stream_tap = Arc::new(Mutex::new(None));
         let tts = Arc::new(TtsEngine::start());
 
-        let stop_bg = Arc::clone(&stop);
-        let configs_bg = Arc::clone(&configs);
-        let meters_bg = Arc::clone(&meters);
-        let tap_bg = Arc::clone(&pending_tap);
-        let replay_tap_bg = Arc::clone(&pending_replay_tap);
-        let stream_tap_bg = Arc::clone(&pending_stream_tap);
-        let tts_queue_bg = tts.playback_queue();
+        let ctx = MixerThreadContext {
+            configs: Arc::clone(&configs),
+            config_version: Arc::clone(&config_version),
+            meters: Arc::clone(&meters),
+            pending_tap: Arc::clone(&pending_tap),
+            pending_replay_tap: Arc::clone(&pending_replay_tap),
+            pending_stream_tap: Arc::clone(&pending_stream_tap),
+            tts_queue: tts.playback_queue(),
+            stop: Arc::clone(&stop),
+        };
 
         let join = thread::Builder::new()
             .name("zlive-audio-mixer".to_string())
             .spawn(move || {
-                mixer_thread_loop(
-                    configs_bg,
-                    meters_bg,
-                    tap_bg,
-                    replay_tap_bg,
-                    stream_tap_bg,
-                    tts_queue_bg,
-                    stop_bg,
-                );
+                mixer_thread_loop(ctx);
             })
             .ok();
 
         Self {
             stop,
             configs,
+            config_version,
             meters,
             pending_tap,
             pending_replay_tap,
@@ -187,7 +196,8 @@ impl AudioEngine {
 
     pub fn update_channels(&self, channels: &[AudioChannelConfig]) {
         if let Ok(mut guard) = self.configs.write() {
-            *guard = channels.to_vec();
+            *guard = Arc::new(channels.to_vec());
+            self.config_version.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -252,7 +262,7 @@ enum ChannelInput {
 }
 
 struct LiveChannel {
-    kind_signature: String,
+    kind: AudioSourceKind,
     input: ChannelInput,
     meter: Arc<AtomicMeter>,
     dsp: ChannelDspState,
@@ -260,18 +270,6 @@ struct LiveChannel {
     telemetry: DspTelemetry,
     smoothed_l: f32,
     smoothed_r: f32,
-}
-
-fn kind_signature(kind: &AudioSourceKind) -> String {
-    match kind {
-        AudioSourceKind::Microphone { device_id } => format!("mic:{device_id:?}"),
-        AudioSourceKind::SystemAudio { exclude_self } => format!("sys:{exclude_self}"),
-        AudioSourceKind::Application { exe_name, pid_hint, .. } => {
-            format!("app:{exe_name}:{pid_hint}")
-        }
-        AudioSourceKind::GameGroup { exe_names } => format!("game:{}", exe_names.join(",")),
-        AudioSourceKind::Tts => "tts".to_string(),
-    }
 }
 
 fn target_from_kind(kind: &AudioSourceKind) -> Option<CaptureTarget> {
@@ -344,15 +342,17 @@ impl Drop for AudioPacer {
     }
 }
 
-fn mixer_thread_loop(
-    configs: Arc<RwLock<Vec<AudioChannelConfig>>>,
-    meters: Arc<RwLock<HashMap<String, Arc<AtomicMeter>>>>,
-    pending_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
-    pending_replay_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
-    pending_stream_tap: Arc<Mutex<Option<Option<AudioStreamTap>>>>,
-    tts_queue: TtsPlaybackQueue,
-    stop: Arc<AtomicBool>,
-) {
+fn mixer_thread_loop(ctx: MixerThreadContext) {
+    let MixerThreadContext {
+        configs,
+        config_version,
+        meters,
+        pending_tap,
+        pending_replay_tap,
+        pending_stream_tap,
+        tts_queue,
+        stop,
+    } = ctx;
     // SAFETY: Raises mixer thread priority via Windows MMCSS "Pro Audio" so games never starve audio.
     let mmcss_handle = unsafe {
         let mut task_idx = 0u32;
@@ -360,6 +360,9 @@ fn mixer_thread_loop(
     };
 
     let mut live_channels: HashMap<String, LiveChannel> = HashMap::new();
+    let mut snapshot: Arc<Vec<AudioChannelConfig>> = Arc::new(Vec::new());
+    let mut cached_version: u64 = 0;
+    let mut default_mic_id: Option<String> = None;
     let mut active_tap: Option<ActiveTap> = None;
     let mut active_replay_tap: Option<ActiveTap> = None;
     let mut active_stream_tap: Option<ActiveStreamTap> = None;
@@ -492,44 +495,47 @@ fn mixer_thread_loop(
             }
         }
 
-        // 2. Sync live WASAPI capture handles with current config
-        let snapshot = configs
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        // 2. Sync live WASAPI capture handles only when channel configuration changes
+        let ver = config_version.load(Ordering::Acquire);
+        if ver != cached_version
+            && let Ok(guard) = configs.read()
+        {
+            snapshot = Arc::clone(&*guard);
+            cached_version = ver;
 
-        let active_ids: HashMap<String, &AudioChannelConfig> =
-            snapshot.iter().map(|c| (c.id.clone(), c)).collect();
-
-        live_channels.retain(|id, _| active_ids.contains_key(id));
-        for ch in &snapshot {
-            let sig = kind_signature(&ch.kind);
-            let needs_create = live_channels
-                .get(&ch.id)
-                .is_none_or(|lc| lc.kind_signature != sig);
-            if needs_create {
-                let meter = Arc::new(AtomicMeter::default());
-                if let Ok(mut mguard) = meters.write() {
-                    mguard.insert(ch.id.clone(), Arc::clone(&meter));
+            live_channels.retain(|id, _| snapshot.iter().any(|c| &c.id == id));
+            for ch in snapshot.iter() {
+                let needs_create = live_channels
+                    .get(&ch.id)
+                    .is_none_or(|lc| lc.kind != ch.kind);
+                if needs_create {
+                    let meter = Arc::new(AtomicMeter::default());
+                    if let Ok(mut mguard) = meters.write() {
+                        mguard.insert(ch.id.clone(), Arc::clone(&meter));
+                    }
+                    let input = match target_from_kind(&ch.kind) {
+                        Some(target) => ChannelInput::Wasapi(WasapiCaptureHandle::start(target)),
+                        None => ChannelInput::Tts(tts_queue.clone()),
+                    };
+                    live_channels.insert(
+                        ch.id.clone(),
+                        LiveChannel {
+                            kind: ch.kind.clone(),
+                            input,
+                            meter,
+                            dsp: ChannelDspState::default(),
+                            pcm_buf: vec![0.0f32; AAC_FRAME_SAMPLES * 2],
+                            telemetry: DspTelemetry::default(),
+                            smoothed_l: 0.0,
+                            smoothed_r: 0.0,
+                        },
+                    );
                 }
-                let input = match target_from_kind(&ch.kind) {
-                    Some(target) => ChannelInput::Wasapi(WasapiCaptureHandle::start(target)),
-                    None => ChannelInput::Tts(tts_queue.clone()),
-                };
-                live_channels.insert(
-                    ch.id.clone(),
-                    LiveChannel {
-                        kind_signature: sig,
-                        input,
-                        meter,
-                        dsp: ChannelDspState::default(),
-                        pcm_buf: vec![0.0f32; AAC_FRAME_SAMPLES * 2],
-                        telemetry: DspTelemetry::default(),
-                        smoothed_l: 0.0,
-                        smoothed_r: 0.0,
-                    },
-                );
             }
+            default_mic_id = snapshot
+                .iter()
+                .find(|c| matches!(c.kind, AudioSourceKind::Microphone { .. }))
+                .map(|c| c.id.clone());
         }
 
         // 3. Mix 1024 stereo frames: Pass 1 (Noise Gate + Compressor), Pass 2 (Sidechain Ducking + Fader + Buses + CUE)
@@ -540,13 +546,8 @@ fn mixer_thread_loop(
         vod_bus.fill(0.0);
         cue_bus.fill(0.0);
 
-        let default_mic_id = snapshot
-            .iter()
-            .find(|c| matches!(c.kind, AudioSourceKind::Microphone { .. }))
-            .map(|c| c.id.clone());
-
         // Pass 1: pop PCM & apply primary FX (Noise Gate + Compressor), recording post-FX dB for sidechain
-        for ch in &snapshot {
+        for ch in snapshot.iter() {
             let Some(live) = live_channels.get_mut(&ch.id) else {
                 continue;
             };
@@ -562,7 +563,7 @@ fn mixer_thread_loop(
 
         // Pass 2: apply sidechain ducking, channel gain, VU meters, and route to buses + CUE monitor
         let mut any_cue = false;
-        for ch in &snapshot {
+        for ch in snapshot.iter() {
             let trigger_db = if ch.filters.duck_enabled {
                 let tid = ch
                     .filters

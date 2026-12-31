@@ -1,3 +1,4 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 pub mod enumerate;
 pub mod image_source;
 pub mod manager;

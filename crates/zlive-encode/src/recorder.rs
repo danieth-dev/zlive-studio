@@ -113,7 +113,7 @@ impl RecordingWriter {
                         break;
                     }
                     if !did_work {
-                        thread::sleep(Duration::from_millis(4));
+                        thread::park_timeout(Duration::from_millis(20));
                     }
                 }
 
@@ -144,7 +144,11 @@ impl RecordingWriter {
 
     pub fn try_send_video(&self, pkt: EncodedVideoPacket) -> bool {
         if let Some(tx) = &self.video_tx {
-            tx.try_send(pkt).is_ok()
+            let ok = tx.try_send(pkt).is_ok();
+            if ok && let Some(join) = &self.join {
+                join.thread().unpark();
+            }
+            ok
         } else {
             false
         }
@@ -172,6 +176,7 @@ impl Drop for RecordingWriter {
         self.video_tx.take();
         self.audio_tx.take();
         if let Some(join) = self.join.take() {
+            join.thread().unpark();
             let _ = join.join();
         }
     }

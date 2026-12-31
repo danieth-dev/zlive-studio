@@ -1051,11 +1051,11 @@ mod tests {
                     dts_100ns: i * 166_667,
                     duration_100ns: 166_667,
                     is_keyframe: is_idr,
-                    annex_b: if is_idr {
+                    annex_b: Arc::from(if is_idr {
                         sample_h264_idr()
                     } else {
                         sample_h264_pframe()
-                    },
+                    }),
                 },
             );
             let is_idr_v = i == 0 || mgr.take_keyframe_request(CanvasKind::Vertical);
@@ -1067,11 +1067,11 @@ mod tests {
                     dts_100ns: i * 166_667,
                     duration_100ns: 166_667,
                     is_keyframe: is_idr_v,
-                    annex_b: if is_idr_v {
+                    annex_b: Arc::from(if is_idr_v {
                         sample_h264_idr()
                     } else {
                         sample_h264_pframe()
-                    },
+                    }),
                 },
             );
             let _ = audio_tx.try_send(EncodedAudioPacket {
@@ -1106,7 +1106,7 @@ mod tests {
                     dts_100ns: frame_i * 166_667,
                     duration_100ns: 166_667,
                     is_keyframe: need_h || frame_i % 10 == 0,
-                    annex_b: sample_h264_idr(),
+                    annex_b: Arc::from(sample_h264_idr()),
                 },
             );
             mgr.push_video(
@@ -1117,7 +1117,7 @@ mod tests {
                     dts_100ns: frame_i * 166_667,
                     duration_100ns: 166_667,
                     is_keyframe: need_v || frame_i % 10 == 0,
-                    annex_b: sample_h264_idr(),
+                    annex_b: Arc::from(sample_h264_idr()),
                 },
             );
             frame_i += 1;
@@ -1218,7 +1218,7 @@ mod tests {
                     dts_100ns: 0,
                     duration_100ns: 166_667,
                     is_keyframe: true,
-                    annex_b: sample_h264_idr(),
+                    annex_b: Arc::from(sample_h264_idr()),
                 },
             );
             if mgr.stats().live_count == 1 {
@@ -1265,7 +1265,7 @@ mod tests {
                     dts_100ns: 166_667,
                     duration_100ns: 166_667,
                     is_keyframe: true,
-                    annex_b: sample_h264_idr(),
+                    annex_b: Arc::from(sample_h264_idr()),
                 },
             );
             if mgr.stats().live_count == 2 {

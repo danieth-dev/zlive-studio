@@ -1,9 +1,11 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 #![forbid(unsafe_code)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod canvas_view;
 mod dock;
 mod engine;
+mod engine_outputs;
 mod icons;
 mod studio_ui;
 mod theme;
@@ -1503,11 +1505,14 @@ impl ApplicationHandler for ZLiveApp {
             });
         }
         let audio_updated = self.poll_async_audio_refreshes();
+        if audio_updated && (self.config.mcp_enabled || self.config.obs_ws_enabled) {
+            self.sync_mcp_state();
+        }
         self.drain_mcp_actions();
         if (self.config.mcp_enabled || self.config.obs_ws_enabled)
             && self.last_mcp_sync.elapsed() >= Duration::from_millis(500)
         {
-            self.sync_mcp_state();
+            self.sync_mcp_telemetry();
         }
         if !minimized
             && (audio_updated || now.duration_since(self.last_ui_tick) >= ui_iv)
@@ -1585,6 +1590,28 @@ impl ZLiveApp {
             }
         } else if self.obs_ws_server.is_some() {
             self.obs_ws_server = None;
+        }
+    }
+
+    fn sync_mcp_telemetry(&mut self) {
+        self.last_mcp_sync = Instant::now();
+        let snap = self.engine.snapshot();
+        if let Ok(mut guard) = self.mcp_state.write() {
+            guard.telemetry = McpTelemetry {
+                compositor_fps: snap.telemetry.compositor_fps,
+                gpu_frame_ms: snap.telemetry.gpu_frame_ms,
+                process_ram_mb: snap.telemetry.process_ram_mb,
+                active_nvenc_sessions: snap.telemetry.active_nvenc_sessions,
+                stream_kbps: snap.telemetry.stream_kbps,
+                record_kbps: snap.telemetry.record_kbps,
+                dropped_frames: snap.telemetry.dropped_frames,
+                gpu_name: snap.telemetry.gpu_name.clone(),
+                gpu_vram_mb: snap.telemetry.gpu_vram_mb,
+                recording_active: snap.recording_stats.active,
+                replay_active: snap.replay_stats.active,
+                stream_active: snap.stream_stats.active,
+                game_mode: self.config.game_mode,
+            };
         }
     }
 

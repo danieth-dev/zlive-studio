@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -50,6 +50,11 @@ use crate::aac::{AAC_FRAME_SAMPLES, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 /// tight voice/video sync without allowing WASAPI clock drift to accumulate latency.
 const MAX_RING_SAMPLES: usize = AAC_FRAME_SAMPLES * AUDIO_CHANNELS as usize * 3;
 
+/// Power-of-two physical ring capacity (~170 ms stereo @ 48 kHz) so the single producer and
+/// single consumer never overwrite each other while keeping latency capped at `MAX_RING_SAMPLES`.
+const RING_CAP: usize = 16_384;
+const RING_MASK: usize = RING_CAP - 1;
+
 #[derive(Debug, Clone)]
 pub enum CaptureTarget {
     Microphone { device_id: Option<String> },
@@ -58,80 +63,110 @@ pub enum CaptureTarget {
     GameGroup { exe_names: Vec<String> },
 }
 
-#[derive(Default)]
-struct RingState {
-    buf: VecDeque<f32>,
-    last_l: f32,
-    last_r: f32,
+struct LockFreeRing {
+    buf: Box<[AtomicU32]>,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    last_l: AtomicU32,
+    last_r: AtomicU32,
 }
 
-/// Shared bounded stereo f32 sample buffer filled by a WASAPI capture thread and drained by the mixer.
+impl Default for LockFreeRing {
+    fn default() -> Self {
+        let mut v = Vec::with_capacity(RING_CAP);
+        for _ in 0..RING_CAP {
+            v.push(AtomicU32::new(0));
+        }
+        Self {
+            buf: v.into_boxed_slice(),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+            last_l: AtomicU32::new(0),
+            last_r: AtomicU32::new(0),
+        }
+    }
+}
+
+/// Lock-free SPSC bounded stereo f32 sample buffer filled by WASAPI capture and drained by the mixer.
 #[derive(Clone, Default)]
 pub struct SampleRing {
-    inner: Arc<Mutex<RingState>>,
+    inner: Arc<LockFreeRing>,
 }
 
 impl SampleRing {
     pub fn push_interleaved(&self, samples: &[f32]) {
         let cap = MAX_RING_SAMPLES & !1;
-        let tail = if samples.len() > cap {
+        let tail_slice = if samples.len() > cap {
             let start = (samples.len() - cap) & !1;
             &samples[start..]
         } else {
             samples
         };
-        if let Ok(mut guard) = self.inner.lock() {
-            if guard.buf.len() + tail.len() > cap {
-                let overflow = (guard.buf.len() + tail.len()).saturating_sub(cap);
-                let drop_count = (overflow + 1) & !1; // Keep L/R stereo alignment!
-                let drain_n = drop_count.min(guard.buf.len());
-                guard.buf.drain(..drain_n);
-            }
-            guard.buf.extend(tail.iter().copied());
+
+        let head = self.inner.head.load(Ordering::Acquire);
+        let tail = self.inner.tail.load(Ordering::Relaxed);
+        let free = RING_CAP.saturating_sub(tail.wrapping_sub(head)) & !1;
+        let n = tail_slice.len().min(free) & !1;
+
+        for (i, &sample) in tail_slice[..n].iter().enumerate() {
+            self.inner.buf[tail.wrapping_add(i) & RING_MASK]
+                .store(sample.to_bits(), Ordering::Relaxed);
         }
+        self.inner.tail.store(tail.wrapping_add(n), Ordering::Release);
     }
 
     pub fn push_silence(&self, stereo_frames: usize) {
-        if let Ok(mut guard) = self.inner.lock() {
-            let count = stereo_frames * 2;
-            if guard.buf.len() + count > MAX_RING_SAMPLES {
-                let overflow = (guard.buf.len() + count).saturating_sub(MAX_RING_SAMPLES);
-                let drop_count = ((overflow + 1) & !1).min(guard.buf.len());
-                guard.buf.drain(..drop_count);
-            }
-            let new_len = guard.buf.len() + count;
-            guard.buf.resize(new_len, 0.0);
+        let count = stereo_frames * 2;
+        let head = self.inner.head.load(Ordering::Acquire);
+        let tail = self.inner.tail.load(Ordering::Relaxed);
+        let free = RING_CAP.saturating_sub(tail.wrapping_sub(head)) & !1;
+        let n = count.min(free) & !1;
+
+        for i in 0..n {
+            self.inner.buf[tail.wrapping_add(i) & RING_MASK].store(0, Ordering::Relaxed);
         }
+        self.inner.tail.store(tail.wrapping_add(n), Ordering::Release);
     }
 
     /// Reads up to `out.len()` interleaved f32 stereo samples, smoothly decaying any underrun
     /// shortfall from the last sample to prevent audible clicks on WASAPI clock drift.
     pub fn pop_into(&self, out: &mut [f32]) {
-        if let Ok(mut guard) = self.inner.lock() {
-            let avail = guard.buf.len().min(out.len()) & !1;
-            for sample in out.iter_mut().take(avail) {
-                if let Some(v) = guard.buf.pop_front() {
-                    *sample = v;
-                }
+        let cap = MAX_RING_SAMPLES & !1;
+        let tail = self.inner.tail.load(Ordering::Acquire);
+        let mut head = self.inner.head.load(Ordering::Relaxed);
+        let mut avail = tail.wrapping_sub(head);
+
+        if avail > cap {
+            head = tail.wrapping_sub(cap);
+            avail = cap;
+        }
+
+        let take = avail.min(out.len()) & !1;
+        for (i, slot) in out.iter_mut().take(take).enumerate() {
+            let bits = self.inner.buf[head.wrapping_add(i) & RING_MASK].load(Ordering::Relaxed);
+            *slot = f32::from_bits(bits);
+        }
+        self.inner.head.store(head.wrapping_add(take), Ordering::Release);
+
+        if take >= 2 {
+            self.inner
+                .last_l
+                .store(out[take - 2].to_bits(), Ordering::Relaxed);
+            self.inner
+                .last_r
+                .store(out[take - 1].to_bits(), Ordering::Relaxed);
+        }
+        if take < out.len() {
+            let mut l = f32::from_bits(self.inner.last_l.load(Ordering::Relaxed));
+            let mut r = f32::from_bits(self.inner.last_r.load(Ordering::Relaxed));
+            for frame in out[take..].as_chunks_mut::<2>().0 {
+                l *= 0.85;
+                r *= 0.85;
+                frame[0] = l;
+                frame[1] = r;
             }
-            if avail >= 2 {
-                guard.last_l = out[avail - 2];
-                guard.last_r = out[avail - 1];
-            }
-            if avail < out.len() {
-                let mut l = guard.last_l;
-                let mut r = guard.last_r;
-                for frame in out[avail..].as_chunks_mut::<2>().0 {
-                    l *= 0.85;
-                    r *= 0.85;
-                    frame[0] = l;
-                    frame[1] = r;
-                }
-                guard.last_l = l;
-                guard.last_r = r;
-            }
-        } else {
-            out.fill(0.0);
+            self.inner.last_l.store(l.to_bits(), Ordering::Relaxed);
+            self.inner.last_r.store(r.to_bits(), Ordering::Relaxed);
         }
     }
 }

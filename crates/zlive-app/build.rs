@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used)]
+
 fn main() {
     if cfg!(target_os = "windows") {
         let mut res = winresource::WindowsResource::new();
