@@ -115,12 +115,12 @@ impl StudioUiState {
                                     13.5,
                                     theme::TEXT_PRIMARY,
                                 ));
-                                ui.add_space(6.0);
+                                ui.add_space(4.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .inner_margin(Margin::symmetric(12, 7))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label(theme::semibold(
@@ -157,12 +157,12 @@ impl StudioUiState {
                                         ));
                                     });
 
-                                ui.add_space(8.0);
+                                ui.add_space(5.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .inner_margin(Margin::symmetric(12, 7))
                                     .show(ui, |ui| {
                                         ui.label(theme::semibold(
                                             "Rendimiento e Integración",
@@ -248,43 +248,110 @@ impl StudioUiState {
                                         });
                                     });
 
-                                ui.add_space(8.0);
+                                ui.add_space(5.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .inner_margin(Margin::symmetric(12, 7))
                                     .show(ui, |ui| {
-                                        ui.label(theme::semibold(
-                                            "Diagnóstico y registro",
-                                            11.5,
-                                            theme::TEXT_SECONDARY,
-                                        ));
-                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(theme::semibold(
+                                                "Diagnóstico y registro",
+                                                11.5,
+                                                theme::TEXT_SECONDARY,
+                                            ));
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if icon_label_button(
+                                                        ui,
+                                                        IconKind::Folder,
+                                                        "Abrir carpeta de logs",
+                                                        theme::ACCENT_TEXT,
+                                                        theme::TEXT_PRIMARY,
+                                                        theme::BG_CARD,
+                                                        theme::BG_HOVER,
+                                                        Stroke::new(1.0, theme::BORDER_STRONG),
+                                                        vec2(0.0, 24.0),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Abre %APPDATA%\\ZLive\\ZLive\\config\\logs",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        signals.open_logs_folder = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(2.0);
                                         ui.label(
                                             RichText::new(
-                                                "Los registros se guardan localmente con rotación automática (5 MB). Las claves de emisión nunca se escriben en disco.",
+                                                "Logs locales con rotación automática (5 MB). Nunca guardan stream_key.",
                                             )
                                             .size(11.0)
                                             .color(theme::TEXT_MUTED),
                                         );
-                                        ui.add_space(8.0);
-                                        if icon_label_button(
-                                            ui,
-                                            IconKind::Folder,
-                                            "Abrir carpeta de logs",
-                                            theme::ACCENT_TEXT,
-                                            theme::TEXT_PRIMARY,
-                                            theme::BG_CARD,
-                                            theme::BG_HOVER,
-                                            Stroke::new(1.0, theme::BORDER_STRONG),
-                                            vec2(0.0, 26.0),
-                                        )
-                                        .on_hover_text("Abre %APPDATA%\\ZLive\\ZLive\\config\\logs")
-                                        .clicked()
-                                        {
-                                            signals.open_logs_folder = true;
-                                        }
+                                    });
+
+                                ui.add_space(5.0);
+                                egui::Frame::new()
+                                    .fill(theme::BG_ELEVATED)
+                                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(12, 7))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(theme::semibold(
+                                                    "Apoyar el proyecto",
+                                                    11.5,
+                                                    theme::TEXT_SECONDARY,
+                                                ));
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Si no puedes donar, puedes ayudar siguiéndome.",
+                                                    )
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_MUTED),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    if ui
+                                                        .button(
+                                                            RichText::new("Instagram")
+                                                                .size(11.5)
+                                                                .color(theme::TEXT_PRIMARY),
+                                                        )
+                                                        .on_hover_text(
+                                                            "https://www.instagram.com/daniethperez/",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                            "https://www.instagram.com/daniethperez/",
+                                                        ));
+                                                    }
+                                                    if ui
+                                                        .button(
+                                                            RichText::new("Donar en Ko-fi")
+                                                                .size(11.5)
+                                                                .color(theme::TEXT_PRIMARY),
+                                                        )
+                                                        .on_hover_text("https://ko-fi.com/danieth")
+                                                        .clicked()
+                                                    {
+                                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                            "https://ko-fi.com/danieth",
+                                                        ));
+                                                    }
+                                                },
+                                            );
+                                        });
                                     });
                             }
                             SettingsTab::Audio => {
@@ -293,12 +360,12 @@ impl StudioUiState {
                                     13.5,
                                     theme::TEXT_PRIMARY,
                                 ));
-                                ui.add_space(6.0);
+                                ui.add_space(4.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .inner_margin(Margin::symmetric(12, 7))
                                     .show(ui, |ui| {
                                         ui.label(theme::semibold(
                                             "Dispositivo de micrófono",
@@ -372,12 +439,12 @@ impl StudioUiState {
                                         }
                                     });
 
-                                ui.add_space(8.0);
+                                ui.add_space(5.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .inner_margin(Margin::symmetric(12, 7))
                                     .show(ui, |ui| {
                                         ui.label(theme::semibold(
                                             "Rendimiento e Integración",
@@ -505,12 +572,12 @@ impl StudioUiState {
                                     13.5,
                                     theme::TEXT_PRIMARY,
                                 ));
-                                ui.add_space(6.0);
+                                ui.add_space(4.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 10))
+                                    .inner_margin(Margin::symmetric(12, 7))
                                     .show(ui, |ui| {
                                         ui.label(theme::semibold(
                                             "Códec de vídeo",

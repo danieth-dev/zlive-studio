@@ -84,6 +84,10 @@ También puedes validar el compositor, grabación, stream y UI directamente desd
 - **Logs:** `%APPDATA%\ZLive\ZLive\config\logs\zlive.log`
 - **Grabaciones y clips:** `Videos\ZLive\` y `Videos\ZLive\Clips\` *(configurable en Ajustes)*.
 
+## Apoyar el proyecto
+
+Si ZLive Studio te resulta útil, puedes apoyar su desarrollo en [Ko-fi](https://ko-fi.com/danieth). Si no puedes donar, también ayudas muchísimo siguiéndome en [Instagram](https://www.instagram.com/daniethperez/).
+
 ## Licencia
 
 Distribuido bajo la licencia **GNU General Public License v3.0 (GPL-3.0)** — consulta el archivo [LICENSE](LICENSE) para más detalles.
