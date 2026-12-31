@@ -5,7 +5,7 @@ use std::mem::size_of;
 use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use egui::epaint::ImageDelta;
-use egui::{ClippedPrimitive, ImageData, TextureFilter, TextureId, TexturesDelta};
+use egui::{ClippedPrimitive, ImageData, TextureFilter, TextureId, TextureWrapMode, TexturesDelta};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D,
@@ -19,7 +19,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA,
     D3D11_MAP_READ, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
     D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC,
-    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MODE,
+    D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_DYNAMIC, D3D11_USAGE_STAGING, D3D11_VIEWPORT,
     ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11InputLayout, ID3D11PixelShader,
     ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
@@ -324,6 +325,15 @@ struct ManagedTexture {
     width: u32,
     height: u32,
     nearest: bool,
+    repeat: bool,
+}
+
+struct DrawBatch {
+    index_start: u32,
+    index_count: u32,
+    vertex_base: i32,
+    scissor: RECT,
+    texture_id: TextureId,
 }
 
 /// Custom zero-copy Direct3D 11 painter for `egui`, running on the exact same `ID3D11Device`
@@ -342,8 +352,13 @@ pub struct EguiD3D11Painter {
     rasterizer: ID3D11RasterizerState,
     sampler_linear: ID3D11SamplerState,
     sampler_nearest: ID3D11SamplerState,
+    sampler_linear_repeat: ID3D11SamplerState,
+    sampler_nearest_repeat: ID3D11SamplerState,
     managed_textures: HashMap<TextureId, ManagedTexture>,
     user_textures: HashMap<u64, ID3D11ShaderResourceView>,
+    scratch_vertices: Vec<GpuVertex>,
+    scratch_indices: Vec<u32>,
+    scratch_batches: Vec<DrawBatch>,
 }
 
 impl EguiD3D11Painter {
@@ -445,8 +460,26 @@ impl EguiD3D11Painter {
                 .context("CreateRasterizerState(egui) failed")?;
             let rasterizer = rasterizer.ok_or_else(|| anyhow!("null egui rasterizer"))?;
 
-            let sampler_linear = create_sampler(device, D3D11_FILTER_MIN_MAG_MIP_LINEAR)?;
-            let sampler_nearest = create_sampler(device, D3D11_FILTER_MIN_MAG_MIP_POINT)?;
+            let sampler_linear = create_sampler(
+                device,
+                D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                D3D11_TEXTURE_ADDRESS_CLAMP,
+            )?;
+            let sampler_nearest = create_sampler(
+                device,
+                D3D11_FILTER_MIN_MAG_MIP_POINT,
+                D3D11_TEXTURE_ADDRESS_CLAMP,
+            )?;
+            let sampler_linear_repeat = create_sampler(
+                device,
+                D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                D3D11_TEXTURE_ADDRESS_WRAP,
+            )?;
+            let sampler_nearest_repeat = create_sampler(
+                device,
+                D3D11_FILTER_MIN_MAG_MIP_POINT,
+                D3D11_TEXTURE_ADDRESS_WRAP,
+            )?;
 
             Ok(Self {
                 vs,
@@ -461,8 +494,13 @@ impl EguiD3D11Painter {
                 rasterizer,
                 sampler_linear,
                 sampler_nearest,
+                sampler_linear_repeat,
+                sampler_nearest_repeat,
                 managed_textures: HashMap::new(),
                 user_textures: HashMap::new(),
+                scratch_vertices: Vec::with_capacity(4096),
+                scratch_indices: Vec::with_capacity(8192),
+                scratch_batches: Vec::with_capacity(128),
             })
         }
     }
@@ -505,11 +543,9 @@ impl EguiD3D11Painter {
             return;
         }
 
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        for pixel in color_image.pixels() {
-            rgba.extend_from_slice(&pixel.to_array());
-        }
+        let rgba = color_image.as_raw();
         let nearest = delta.options.magnification == TextureFilter::Nearest;
+        let repeat = delta.options.wrap_mode == TextureWrapMode::Repeat;
 
         if let Some([x, y]) = delta.pos
             && let Some(existing) = self.managed_textures.get_mut(&id)
@@ -536,6 +572,7 @@ impl EguiD3D11Painter {
                 );
             }
             existing.nearest = nearest;
+            existing.repeat = repeat;
             return;
         }
 
@@ -596,6 +633,7 @@ impl EguiD3D11Painter {
                     width,
                     height,
                     nearest,
+                    repeat,
                 },
             );
         }
@@ -608,17 +646,9 @@ impl EguiD3D11Painter {
         pixels_per_point: f32,
         clipped_primitives: &[ClippedPrimitive],
     ) {
-        let mut vertices = Vec::new();
-        let mut indices = Vec::new();
-
-        struct DrawBatch {
-            index_start: u32,
-            index_count: u32,
-            vertex_base: i32,
-            scissor: RECT,
-            texture_id: TextureId,
-        }
-        let mut batches = Vec::new();
+        self.scratch_vertices.clear();
+        self.scratch_indices.clear();
+        self.scratch_batches.clear();
 
         for clipped in clipped_primitives {
             let egui::epaint::Primitive::Mesh(mesh) = &clipped.primitive else {
@@ -644,12 +674,13 @@ impl EguiD3D11Painter {
                 continue;
             }
 
-            let vertex_base = vertices.len() as i32;
-            let index_start = indices.len() as u32;
+            let vertex_base = self.scratch_vertices.len() as i32;
+            let index_start = self.scratch_indices.len() as u32;
 
+            self.scratch_vertices.reserve(mesh.vertices.len());
             for v in &mesh.vertices {
                 let [r, g, b, a] = v.color.to_array();
-                vertices.push(GpuVertex {
+                self.scratch_vertices.push(GpuVertex {
                     pos: [v.pos.x, v.pos.y],
                     uv: [v.uv.x, v.uv.y],
                     color: [
@@ -660,9 +691,9 @@ impl EguiD3D11Painter {
                     ],
                 });
             }
-            indices.extend_from_slice(&mesh.indices);
+            self.scratch_indices.extend_from_slice(&mesh.indices);
 
-            batches.push(DrawBatch {
+            self.scratch_batches.push(DrawBatch {
                 index_start,
                 index_count: mesh.indices.len() as u32,
                 vertex_base,
@@ -676,11 +707,13 @@ impl EguiD3D11Painter {
             });
         }
 
-        if batches.is_empty() {
+        if self.scratch_batches.is_empty() {
             return;
         }
 
-        if !self.ensure_buffers(gpu.device(), vertices.len(), indices.len()) {
+        let v_len = self.scratch_vertices.len();
+        let i_len = self.scratch_indices.len();
+        if !self.ensure_buffers(gpu.device(), v_len, i_len) {
             return;
         }
 
@@ -696,7 +729,7 @@ impl EguiD3D11Painter {
                 .Map(vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
                 .is_ok()
             {
-                let bytes = bytemuck::cast_slice(&vertices);
+                let bytes = bytemuck::cast_slice(&self.scratch_vertices);
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
                     mapped.pData.cast::<u8>(),
@@ -710,7 +743,7 @@ impl EguiD3D11Painter {
                 .Map(ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped_i))
                 .is_ok()
             {
-                let bytes = bytemuck::cast_slice(&indices);
+                let bytes = bytemuck::cast_slice(&self.scratch_indices);
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
                     mapped_i.pData.cast::<u8>(),
@@ -740,19 +773,19 @@ impl EguiD3D11Painter {
             ];
             let mut last_video_flag: Option<bool> = None;
 
-            for batch in batches {
-                let (srv, is_video, nearest) = match batch.texture_id {
+            for batch in &self.scratch_batches {
+                let (srv, is_video, nearest, repeat) = match batch.texture_id {
                     TextureId::User(user_id) => {
                         let Some(srv) = self.user_textures.get(&user_id) else {
                             continue;
                         };
-                        (srv.clone(), true, false)
+                        (srv.clone(), true, false, false)
                     }
                     managed_id => {
                         let Some(tex) = self.managed_textures.get(&managed_id) else {
                             continue;
                         };
-                        (tex.srv.clone(), false, tex.nearest)
+                        (tex.srv.clone(), false, tex.nearest, tex.repeat)
                     }
                 };
 
@@ -783,10 +816,11 @@ impl EguiD3D11Painter {
                     last_video_flag = Some(is_video);
                 }
 
-                let sampler = if nearest {
-                    &self.sampler_nearest
-                } else {
-                    &self.sampler_linear
+                let sampler = match (nearest, repeat) {
+                    (true, true) => &self.sampler_nearest_repeat,
+                    (true, false) => &self.sampler_nearest,
+                    (false, true) => &self.sampler_linear_repeat,
+                    (false, false) => &self.sampler_linear,
                 };
                 ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
                 ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
@@ -842,18 +876,19 @@ impl EguiD3D11Painter {
 unsafe fn create_sampler(
     device: &ID3D11Device,
     filter: windows::Win32::Graphics::Direct3D11::D3D11_FILTER,
+    address_mode: D3D11_TEXTURE_ADDRESS_MODE,
 ) -> Result<ID3D11SamplerState> {
     let desc = D3D11_SAMPLER_DESC {
         Filter: filter,
-        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressU: address_mode,
+        AddressV: address_mode,
+        AddressW: address_mode,
         ComparisonFunc: D3D11_COMPARISON_NEVER,
         MaxLOD: f32::MAX,
         ..Default::default()
     };
     let mut sampler = None;
-    // SAFETY: Creates a standard clamped D3D11 sampler state.
+    // SAFETY: Creates a standard D3D11 sampler state.
     unsafe {
         device
             .CreateSamplerState(&desc, Some(&mut sampler))

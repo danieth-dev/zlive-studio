@@ -24,9 +24,11 @@ uuid.workspace = true
 winit.workspace = true
 zlive-audio = { path = "../zlive-audio" }
 zlive-capture = { path = "../zlive-capture" }
+zlive-chat = { path = "../zlive-chat" }
 zlive-core = { path = "../zlive-core" }
 zlive-encode = { path = "../zlive-encode" }
 zlive-gpu = { path = "../zlive-gpu" }
+zlive-mcp = { path = "../zlive-mcp" }
 zlive-stream = { path = "../zlive-stream" }
 
 [build-dependencies]

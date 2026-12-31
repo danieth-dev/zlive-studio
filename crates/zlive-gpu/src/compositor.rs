@@ -15,14 +15,15 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_FILL_SOLID,
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE,
     D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RESOURCE_MISC_SHARED,
-    D3D11_SAMPLER_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
-    ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_SAMPLER_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
+    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState,
+    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIResource;
+use windows::Win32::Graphics::Dxgi::{IDXGIKeyedMutex, IDXGIResource};
 use windows::core::{Interface, PCSTR};
 use zlive_core::{
     CanvasKind, HORIZONTAL_HEIGHT, HORIZONTAL_WIDTH, LayerTransform, VERTICAL_HEIGHT,
@@ -30,6 +31,7 @@ use zlive_core::{
 };
 
 use crate::device::GpuContext;
+use crate::effects::EffectPipeline;
 
 const COMPOSITOR_HLSL: &str = r#"
 cbuffer LayerConstants : register(b0)
@@ -252,6 +254,46 @@ impl CanvasTarget {
     }
 }
 
+struct PreviewTarget {
+    texture: ID3D11Texture2D,
+    keyed_mutex: IDXGIKeyedMutex,
+}
+
+impl PreviewTarget {
+    fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
+        };
+        // SAFETY: Standard D3D11 shared keyed-mutex texture allocation for cross-device UI preview.
+        unsafe {
+            let mut tex: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .with_context(|| format!("CreateTexture2D preview({width}x{height}) failed"))?;
+            let texture = tex.ok_or_else(|| anyhow!("CreateTexture2D preview returned null"))?;
+            let keyed_mutex: IDXGIKeyedMutex = texture
+                .cast()
+                .context("Preview texture -> IDXGIKeyedMutex failed")?;
+            Ok(Self {
+                texture,
+                keyed_mutex,
+            })
+        }
+    }
+}
+
 struct ActiveFade {
     started: Instant,
     duration: Duration,
@@ -264,12 +306,15 @@ pub struct Compositor {
     vertical: CanvasTarget,
     horizontal_prev: CanvasTarget,
     vertical_prev: CanvasTarget,
+    preview_h: PreviewTarget,
+    preview_v: PreviewTarget,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     cbuffer: ID3D11Buffer,
     sampler: ID3D11SamplerState,
     blend_state: ID3D11BlendState,
     rasterizer: ID3D11RasterizerState,
+    effects: EffectPipeline,
     active_fade: Option<ActiveFade>,
 }
 
@@ -322,6 +367,9 @@ impl Compositor {
         let vertical = CanvasTarget::new(device, VERTICAL_WIDTH, VERTICAL_HEIGHT)?;
         let horizontal_prev = CanvasTarget::new(device, HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?;
         let vertical_prev = CanvasTarget::new(device, VERTICAL_WIDTH, VERTICAL_HEIGHT)?;
+        let preview_h = PreviewTarget::new(device, HORIZONTAL_WIDTH, HORIZONTAL_HEIGHT)?;
+        let preview_v = PreviewTarget::new(device, VERTICAL_WIDTH, VERTICAL_HEIGHT)?;
+        let effects = EffectPipeline::new(gpu)?;
 
         let vs_bytes = compile_hlsl(COMPOSITOR_HLSL, "vs_main", "vs_5_0")?;
         let ps_bytes = compile_hlsl(COMPOSITOR_HLSL, "ps_main", "ps_5_0")?;
@@ -402,12 +450,15 @@ impl Compositor {
                 vertical,
                 horizontal_prev,
                 vertical_prev,
+                preview_h,
+                preview_v,
                 vs,
                 ps,
                 cbuffer,
                 sampler,
                 blend_state,
                 rasterizer,
+                effects,
                 active_fade: None,
             })
         }
@@ -445,49 +496,99 @@ impl Compositor {
             self.active_fade = None;
         }
 
-        let (target, prev_target) = match canvas {
-            CanvasKind::Horizontal => (&self.horizontal, &self.horizontal_prev),
-            CanvasKind::Vertical => (&self.vertical, &self.vertical_prev),
-        };
-
         let ctx = gpu.context();
         // SAFETY: Standard D3D11 render target binding and instanceless quad draw calls.
         unsafe {
-            // Unbind SRVs first so D3D11 never warns about simultaneous SRV + RTV binding.
             let empty_srv: [Option<ID3D11ShaderResourceView>; 1] = [None];
             ctx.PSSetShaderResources(0, Some(&empty_srv));
 
-            let rtvs = [Some(target.rtv.clone())];
-            ctx.OMSetRenderTargets(Some(&rtvs), None);
-            ctx.ClearRenderTargetView(&target.rtv, &[0.043, 0.047, 0.067, 1.0]);
-
-            let viewport = D3D11_VIEWPORT {
-                TopLeftX: 0.0,
-                TopLeftY: 0.0,
-                Width: target.width as f32,
-                Height: target.height as f32,
-                MinDepth: 0.0,
-                MaxDepth: 1.0,
+            let bind_compositor_state = |ctx: &ID3D11DeviceContext,
+                                         target: &CanvasTarget,
+                                         vs: &ID3D11VertexShader,
+                                         ps: &ID3D11PixelShader,
+                                         sampler: &ID3D11SamplerState,
+                                         cbuffer: &ID3D11Buffer,
+                                         blend_state: &ID3D11BlendState,
+                                         rasterizer: &ID3D11RasterizerState| {
+                let rtvs = [Some(target.rtv.clone())];
+                ctx.OMSetRenderTargets(Some(&rtvs), None);
+                let viewport = D3D11_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: target.width as f32,
+                    Height: target.height as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                ctx.RSSetViewports(Some(&[viewport]));
+                ctx.RSSetState(rasterizer);
+                ctx.OMSetBlendState(blend_state, None, 0xFFFF_FFFF);
+                ctx.IASetInputLayout(None);
+                ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                ctx.VSSetShader(vs, None);
+                ctx.PSSetShader(ps, None);
+                ctx.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+                let cb = [Some(cbuffer.clone())];
+                ctx.VSSetConstantBuffers(0, Some(&cb));
+                ctx.PSSetConstantBuffers(0, Some(&cb));
             };
-            ctx.RSSetViewports(Some(&[viewport]));
-            ctx.RSSetState(&self.rasterizer);
-            ctx.OMSetBlendState(&self.blend_state, None, 0xFFFF_FFFF);
-            ctx.IASetInputLayout(None);
-            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-            ctx.VSSetShader(&self.vs, None);
-            ctx.PSSetShader(&self.ps, None);
-            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
-            let cb = [Some(self.cbuffer.clone())];
-            ctx.VSSetConstantBuffers(0, Some(&cb));
-            ctx.PSSetConstantBuffers(0, Some(&cb));
+            let (target, _prev_target, _) = match canvas {
+                CanvasKind::Horizontal => (&self.horizontal, &self.horizontal_prev, &self.preview_h),
+                CanvasKind::Vertical => (&self.vertical, &self.vertical_prev, &self.preview_v),
+            };
+            ctx.ClearRenderTargetView(&target.rtv, &[0.043, 0.047, 0.067, 1.0]);
+            bind_compositor_state(
+                ctx,
+                target,
+                &self.vs,
+                &self.ps,
+                &self.sampler,
+                &self.cbuffer,
+                &self.blend_state,
+                &self.rasterizer,
+            );
 
             for layer in layers {
                 if !layer.transform.visible || layer.transform.style.opacity <= 0.001 {
                     continue;
                 }
-                let mode = match layer.texture {
-                    Some(_) if layer.use_source_alpha => 1u32,
+                let mut tex_clone: Option<ID3D11ShaderResourceView> = None;
+                let mut effective_alpha = layer.use_source_alpha;
+                if let Some(src_srv) = layer.texture
+                    && layer.transform.effects.iter().any(|e| e.enabled)
+                {
+                    ctx.OMSetRenderTargets(None, None);
+                    if let Some((fx_srv, fx_alpha)) = self.effects.process(
+                        gpu,
+                        src_srv,
+                        layer.texture_size[0].max(1.0) as u32,
+                        layer.texture_size[1].max(1.0) as u32,
+                        layer.use_source_alpha,
+                        &layer.transform.effects,
+                    ) {
+                        tex_clone = Some(fx_srv.clone());
+                        effective_alpha = fx_alpha;
+                    }
+                    let target_now = match canvas {
+                        CanvasKind::Horizontal => &self.horizontal,
+                        CanvasKind::Vertical => &self.vertical,
+                    };
+                    bind_compositor_state(
+                        ctx,
+                        target_now,
+                        &self.vs,
+                        &self.ps,
+                        &self.sampler,
+                        &self.cbuffer,
+                        &self.blend_state,
+                        &self.rasterizer,
+                    );
+                }
+
+                let final_srv = tex_clone.as_ref().or(layer.texture);
+                let mode = match final_srv {
+                    Some(_) if effective_alpha => 1u32,
                     Some(_) => 0u32,
                     None => 2u32,
                 };
@@ -499,8 +600,14 @@ impl Compositor {
                         layer.transform.height,
                     ],
                     canvas_and_src: [
-                        target.width as f32,
-                        target.height as f32,
+                        match canvas {
+                            CanvasKind::Horizontal => self.horizontal.width as f32,
+                            CanvasKind::Vertical => self.vertical.width as f32,
+                        },
+                        match canvas {
+                            CanvasKind::Horizontal => self.horizontal.height as f32,
+                            CanvasKind::Vertical => self.vertical.height as f32,
+                        },
                         layer.texture_size[0].max(1.0),
                         layer.texture_size[1].max(1.0),
                     ],
@@ -521,12 +628,16 @@ impl Compositor {
                     ],
                     flags: [mode, 0, 0, 0],
                 };
-                self.upload_constants(ctx, &constants);
-                let srvs = [layer.texture.cloned()];
+                upload_constants_buf(&self.cbuffer, ctx, &constants);
+                let srvs = [final_srv.cloned()];
                 ctx.PSSetShaderResources(0, Some(&srvs));
                 ctx.Draw(4, 0);
             }
 
+            let (target, prev_target, preview) = match canvas {
+                CanvasKind::Horizontal => (&self.horizontal, &self.horizontal_prev, &self.preview_h),
+                CanvasKind::Vertical => (&self.vertical, &self.vertical_prev, &self.preview_v),
+            };
             // Cross-fade previous scene smoothly over new scene when transition is active.
             if let Some(prev_alpha) = fade_prev_alpha
                 && prev_alpha > 0.001
@@ -546,7 +657,7 @@ impl Compositor {
                     style_b: [0.0, 0.0, 1.0, 1.0],
                     flags: [0, 0, 0, 0],
                 };
-                self.upload_constants(ctx, &constants);
+                upload_constants_buf(&self.cbuffer, ctx, &constants);
                 let srvs = [Some(prev_target.srv.clone())];
                 ctx.PSSetShaderResources(0, Some(&srvs));
                 ctx.Draw(4, 0);
@@ -554,26 +665,40 @@ impl Compositor {
 
             ctx.PSSetShaderResources(0, Some(&empty_srv));
             ctx.OMSetRenderTargets(None, None);
-        }
-    }
 
-    unsafe fn upload_constants(&self, ctx: &ID3D11DeviceContext, constants: &LayerConstants) {
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: Maps dynamic constant buffer with WRITE_DISCARD and copies exact POD bytes.
-        unsafe {
-            if ctx
-                .Map(&self.cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                .is_ok()
-            {
-                std::ptr::copy_nonoverlapping(
-                    bytemuck::bytes_of(constants).as_ptr(),
-                    mapped.pData.cast::<u8>(),
-                    size_of::<LayerConstants>(),
-                );
-                ctx.Unmap(&self.cbuffer, 0);
+            // Publish completed frame to keyed-mutex preview texture so UI never reads a partial Clear+Draw.
+            if preview.keyed_mutex.AcquireSync(0, 0).is_ok() {
+                ctx.CopyResource(&preview.texture, &target.texture);
+                ctx.Flush();
+                let _ = preview.keyed_mutex.ReleaseSync(0);
             }
         }
     }
+}
+
+unsafe fn upload_constants_buf(
+    cbuffer: &ID3D11Buffer,
+    ctx: &ID3D11DeviceContext,
+    constants: &LayerConstants,
+) {
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: Maps dynamic constant buffer with WRITE_DISCARD and copies exact POD bytes.
+    unsafe {
+        if ctx
+            .Map(cbuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+            .is_ok()
+        {
+            std::ptr::copy_nonoverlapping(
+                bytemuck::bytes_of(constants).as_ptr(),
+                mapped.pData.cast::<u8>(),
+                size_of::<LayerConstants>(),
+            );
+            ctx.Unmap(cbuffer, 0);
+        }
+    }
+}
+
+impl Compositor {
 
     pub fn horizontal_srv(&self) -> &ID3D11ShaderResourceView {
         &self.horizontal.srv
@@ -591,28 +716,28 @@ impl Compositor {
         &self.vertical.texture
     }
 
-    /// Exports DXGI shared handles (`ID3D11Texture2D`) for the Horizontal and Vertical VRAM targets
-    /// so a separate UI `ID3D11Device` can sample them 100% zero-copy with zero mutex contention.
+    /// Exports DXGI shared handles (`ID3D11Texture2D`) for the keyed-mutex Horizontal and Vertical
+    /// preview textures so a separate UI `ID3D11Device` always reads completed frames without tearing.
     pub fn shared_handles(&self) -> Result<(usize, usize)> {
-        // SAFETY: Queries legacy DXGI shared handle from valid D3D11_RESOURCE_MISC_SHARED textures.
+        // SAFETY: Queries legacy DXGI shared handle from valid D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX textures.
         unsafe {
             let res_h: IDXGIResource = self
-                .horizontal
+                .preview_h
                 .texture
                 .cast()
-                .context("horizontal texture -> IDXGIResource failed")?;
+                .context("preview_h texture -> IDXGIResource failed")?;
             let h_handle = res_h
                 .GetSharedHandle()
-                .context("horizontal GetSharedHandle failed")?;
+                .context("preview_h GetSharedHandle failed")?;
 
             let res_v: IDXGIResource = self
-                .vertical
+                .preview_v
                 .texture
                 .cast()
-                .context("vertical texture -> IDXGIResource failed")?;
+                .context("preview_v texture -> IDXGIResource failed")?;
             let v_handle = res_v
                 .GetSharedHandle()
-                .context("vertical GetSharedHandle failed")?;
+                .context("preview_v GetSharedHandle failed")?;
 
             Ok((h_handle.0 as usize, v_handle.0 as usize))
         }

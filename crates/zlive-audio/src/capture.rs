@@ -1,11 +1,14 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
@@ -13,14 +16,22 @@ use windows::Win32::Media::Audio::{
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
     AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync,
-    IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, ActivateAudioInterfaceAsync, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE, IActivateAudioInterfaceAsyncOperation, IActivateAudioInterfaceCompletionHandler,
     IActivateAudioInterfaceCompletionHandler_Impl, IAudioCaptureClient, IAudioClient,
     IMMDeviceEnumerator, MMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-    WAVEFORMATEX, eCapture, eConsole, eRender,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
 };
-use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
+use windows::Win32::Media::Multimedia::{
+    KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT,
+};
+use zlive_core::MicInputRouting;
+
+const WAVE_FORMAT_PCM_TAG: u32 = 1;
+const WAVE_FORMAT_EXTENSIBLE_TAG: u32 = 0xFFFE;
+const KSDATAFORMAT_SUBTYPE_PCM_GUID: windows_core::GUID =
+    windows_core::GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemAlloc,
@@ -28,7 +39,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
-    GetCurrentProcessId, WaitForSingleObject,
+    GetCurrentProcessId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows::Win32::System::Variant::VT_BLOB;
 use windows_core::{HRESULT, Interface, PCWSTR, implement, w};
@@ -44,12 +55,20 @@ pub enum CaptureTarget {
     Microphone { device_id: Option<String> },
     SystemLoopback { exclude_self: bool },
     ProcessLoopback { pid: u32, exe_name: String },
+    GameGroup { exe_names: Vec<String> },
+}
+
+#[derive(Default)]
+struct RingState {
+    buf: VecDeque<f32>,
+    last_l: f32,
+    last_r: f32,
 }
 
 /// Shared bounded stereo f32 sample buffer filled by a WASAPI capture thread and drained by the mixer.
 #[derive(Clone, Default)]
 pub struct SampleRing {
-    inner: Arc<Mutex<VecDeque<f32>>>,
+    inner: Arc<Mutex<RingState>>,
 }
 
 impl SampleRing {
@@ -62,46 +81,83 @@ impl SampleRing {
             samples
         };
         if let Ok(mut guard) = self.inner.lock() {
-            if guard.len() + tail.len() > cap {
-                let overflow = (guard.len() + tail.len()).saturating_sub(cap);
+            if guard.buf.len() + tail.len() > cap {
+                let overflow = (guard.buf.len() + tail.len()).saturating_sub(cap);
                 let drop_count = (overflow + 1) & !1; // Keep L/R stereo alignment!
-                let drain_n = drop_count.min(guard.len());
-                guard.drain(..drain_n);
+                let drain_n = drop_count.min(guard.buf.len());
+                guard.buf.drain(..drain_n);
             }
-            guard.extend(tail.iter().copied());
+            guard.buf.extend(tail.iter().copied());
         }
     }
 
     pub fn push_silence(&self, stereo_frames: usize) {
         if let Ok(mut guard) = self.inner.lock() {
             let count = stereo_frames * 2;
-            if guard.len() + count > MAX_RING_SAMPLES {
-                let overflow = (guard.len() + count).saturating_sub(MAX_RING_SAMPLES);
-                let drop_count = ((overflow + 1) & !1).min(guard.len());
-                guard.drain(..drop_count);
+            if guard.buf.len() + count > MAX_RING_SAMPLES {
+                let overflow = (guard.buf.len() + count).saturating_sub(MAX_RING_SAMPLES);
+                let drop_count = ((overflow + 1) & !1).min(guard.buf.len());
+                guard.buf.drain(..drop_count);
             }
-            let new_len = guard.len() + count;
-            guard.resize(new_len, 0.0);
+            let new_len = guard.buf.len() + count;
+            guard.buf.resize(new_len, 0.0);
         }
     }
 
-    /// Reads up to `out.len()` interleaved f32 stereo samples, zero-filling any shortfall.
+    /// Reads up to `out.len()` interleaved f32 stereo samples, smoothly decaying any underrun
+    /// shortfall from the last sample to prevent audible clicks on WASAPI clock drift.
     pub fn pop_into(&self, out: &mut [f32]) {
-        out.fill(0.0);
         if let Ok(mut guard) = self.inner.lock() {
-            let avail = guard.len().min(out.len()) & !1;
+            let avail = guard.buf.len().min(out.len()) & !1;
             for sample in out.iter_mut().take(avail) {
-                if let Some(v) = guard.pop_front() {
+                if let Some(v) = guard.buf.pop_front() {
                     *sample = v;
                 }
             }
+            if avail >= 2 {
+                guard.last_l = out[avail - 2];
+                guard.last_r = out[avail - 1];
+            }
+            if avail < out.len() {
+                let mut l = guard.last_l;
+                let mut r = guard.last_r;
+                for frame in out[avail..].as_chunks_mut::<2>().0 {
+                    l *= 0.85;
+                    r *= 0.85;
+                    frame[0] = l;
+                    frame[1] = r;
+                }
+                guard.last_l = l;
+                guard.last_r = r;
+            }
+        } else {
+            out.fill(0.0);
         }
+    }
+}
+
+fn encode_routing(r: MicInputRouting) -> u8 {
+    match r {
+        MicInputRouting::Auto => 0,
+        MicInputRouting::Input1 => 1,
+        MicInputRouting::Input2 => 2,
+        MicInputRouting::MonoSum => 3,
+    }
+}
+
+fn decode_routing(v: u8) -> MicInputRouting {
+    match v {
+        1 => MicInputRouting::Input1,
+        2 => MicInputRouting::Input2,
+        3 => MicInputRouting::MonoSum,
+        _ => MicInputRouting::Auto,
     }
 }
 
 pub struct WasapiCaptureHandle {
     stop: Arc<AtomicBool>,
     ring: SampleRing,
+    mic_routing: Arc<AtomicU8>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -109,21 +165,33 @@ impl WasapiCaptureHandle {
     pub fn start(target: CaptureTarget) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let ring = SampleRing::default();
+        let mic_routing = Arc::new(AtomicU8::new(0));
         let stop_bg = Arc::clone(&stop);
         let ring_bg = ring.clone();
+        let routing_bg = Arc::clone(&mic_routing);
 
         let join = thread::Builder::new()
             .name("zlive-wasapi-cap".to_string())
             .spawn(move || {
-                capture_thread_loop(target, ring_bg, stop_bg);
+                capture_thread_loop(target, ring_bg, routing_bg, stop_bg);
             })
             .ok();
 
-        Self { stop, ring, join }
+        Self {
+            stop,
+            ring,
+            mic_routing,
+            join,
+        }
     }
 
     pub fn ring(&self) -> &SampleRing {
         &self.ring
+    }
+
+    pub fn set_mic_routing(&self, routing: MicInputRouting) {
+        self.mic_routing
+            .store(encode_routing(routing), Ordering::Relaxed);
     }
 }
 
@@ -136,7 +204,12 @@ impl Drop for WasapiCaptureHandle {
     }
 }
 
-fn capture_thread_loop(target: CaptureTarget, ring: SampleRing, stop: Arc<AtomicBool>) {
+fn capture_thread_loop(
+    target: CaptureTarget,
+    ring: SampleRing,
+    mic_routing: Arc<AtomicU8>,
+    stop: Arc<AtomicBool>,
+) {
     // SAFETY: Initializes COM MTA + MMCSS "Pro Audio" priority for this dedicated WASAPI thread.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -144,7 +217,7 @@ fn capture_thread_loop(target: CaptureTarget, ring: SampleRing, stop: Arc<Atomic
         let mmcss_handle = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_idx).ok();
 
         while !stop.load(Ordering::Relaxed) {
-            match run_capture_session(&target, &ring, &stop) {
+            match run_capture_session(&target, &ring, &mic_routing, &stop) {
                 Ok(()) => break,
                 Err(err) => {
                     debug!("WASAPI capture session ({target:?}) ended/retrying: {err:#}");
@@ -164,72 +237,304 @@ fn capture_thread_loop(target: CaptureTarget, ring: SampleRing, stop: Arc<Atomic
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum SampleEncoding {
+    Float32,
+    Pcm16,
+    Pcm24,
+    Pcm32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NativeCaptureFormat {
+    sample_rate: u32,
+    channels: usize,
+    block_align: usize,
+    encoding: SampleEncoding,
+}
+
+unsafe fn detect_native_format(wfx: &WAVEFORMATEX) -> Result<NativeCaptureFormat> {
+    let tag = wfx.wFormatTag as u32;
+    let bits = wfx.wBitsPerSample;
+    let encoding = if tag == WAVE_FORMAT_IEEE_FLOAT && bits == 32 {
+        SampleEncoding::Float32
+    } else if tag == WAVE_FORMAT_PCM_TAG {
+        match bits {
+            16 => SampleEncoding::Pcm16,
+            24 => SampleEncoding::Pcm24,
+            32 => SampleEncoding::Pcm32,
+            _ => return Err(anyhow!("Unsupported PCM bit depth: {bits}")),
+        }
+    } else if tag == WAVE_FORMAT_EXTENSIBLE_TAG {
+        // SAFETY: When wFormatTag == WAVE_FORMAT_EXTENSIBLE, wfx is the header of WAVEFORMATEXTENSIBLE.
+        let ext = unsafe { &*(wfx as *const WAVEFORMATEX).cast::<WAVEFORMATEXTENSIBLE>() };
+        let sub = ext.SubFormat;
+        if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
+            SampleEncoding::Float32
+        } else if sub == KSDATAFORMAT_SUBTYPE_PCM_GUID {
+            match bits {
+                16 => SampleEncoding::Pcm16,
+                24 => SampleEncoding::Pcm24,
+                32 => SampleEncoding::Pcm32,
+                _ => return Err(anyhow!("Unsupported extensible PCM bit depth: {bits}")),
+            }
+        } else {
+            return Err(anyhow!("Unsupported WAVEFORMATEXTENSIBLE SubFormat: {sub:?}"));
+        }
+    } else {
+        return Err(anyhow!("Unsupported WAVEFORMATEX tag: {tag}, bits: {bits}"));
+    };
+
+    Ok(NativeCaptureFormat {
+        sample_rate: wfx.nSamplesPerSec.max(8000),
+        channels: (wfx.nChannels as usize).max(1),
+        block_align: (wfx.nBlockAlign as usize).max((wfx.nChannels as usize).max(1) * (bits as usize / 8)),
+        encoding,
+    })
+}
+
+#[inline]
+unsafe fn read_sample_f32(ptr: *const u8, encoding: SampleEncoding) -> f32 {
+    // SAFETY: Caller guarantees `ptr` points within the valid WASAPI capture buffer for the frame's channel.
+    unsafe {
+        match encoding {
+            SampleEncoding::Float32 => ptr.cast::<f32>().read_unaligned(),
+            SampleEncoding::Pcm16 => (ptr.cast::<i16>().read_unaligned() as f32) / 32768.0,
+            SampleEncoding::Pcm24 => {
+                let b0 = *ptr as i32;
+                let b1 = *ptr.add(1) as i32;
+                let b2 = (*ptr.add(2) as i8) as i32;
+                let val = (b2 << 16) | (b1 << 8) | b0;
+                (val as f32) / 8_388_608.0
+            }
+            SampleEncoding::Pcm32 => (ptr.cast::<i32>().read_unaligned() as f32) / 2_147_483_648.0,
+        }
+    }
+}
+
+/// Converts raw WASAPI packet bytes (any channel count & PCM/Float format) into stereo interleaved f32.
+unsafe fn convert_packet_to_stereo(
+    data_ptr: *const u8,
+    num_frames: usize,
+    fmt: NativeCaptureFormat,
+    routing: MicInputRouting,
+    out_stereo: &mut Vec<f32>,
+) {
+    out_stereo.clear();
+    out_stereo.reserve(num_frames * 2);
+    let ch_count = fmt.channels;
+    let bps = match fmt.encoding {
+        SampleEncoding::Float32 | SampleEncoding::Pcm32 => 4usize,
+        SampleEncoding::Pcm24 => 3usize,
+        SampleEncoding::Pcm16 => 2usize,
+    };
+
+    for f in 0..num_frames {
+        let frame_ptr = unsafe { data_ptr.add(f * fmt.block_align) };
+        let c0 = unsafe { read_sample_f32(frame_ptr, fmt.encoding) };
+        let c1 = if ch_count >= 2 {
+            unsafe { read_sample_f32(frame_ptr.add(bps), fmt.encoding) }
+        } else {
+            c0
+        };
+
+        let (l, r) = match routing {
+            MicInputRouting::Auto => (c0, c1),
+            MicInputRouting::Input1 => (c0, c0),
+            MicInputRouting::Input2 => (c1, c1),
+            MicInputRouting::MonoSum => {
+                if ch_count == 1 {
+                    (c0, c0)
+                } else if ch_count == 2 {
+                    let m = (c0 + c1) * 0.5;
+                    (m, m)
+                } else {
+                    let mut sum = 0.0f32;
+                    for c in 0..ch_count {
+                        sum += unsafe { read_sample_f32(frame_ptr.add(c * bps), fmt.encoding) };
+                    }
+                    let m = sum / ch_count as f32;
+                    (m, m)
+                }
+            }
+        };
+        out_stereo.push(l);
+        out_stereo.push(r);
+    }
+}
+
+struct CaptureResampler {
+    resampler: SincFixedIn<f32>,
+    chunk_size: usize,
+    pending_l: VecDeque<f32>,
+    pending_r: VecDeque<f32>,
+    in_buf: [Vec<f32>; 2],
+    out_interleaved: Vec<f32>,
+}
+
+impl CaptureResampler {
+    fn new(in_rate: u32, out_rate: u32) -> Result<Self> {
+        let chunk_size = 480usize;
+        let ratio = f64::from(out_rate) / f64::from(in_rate);
+        let params = SincInterpolationParameters {
+            sinc_len: 128,
+            f_cutoff: 0.95,
+            interpolation: SincInterpolationType::Linear,
+            oversampling_factor: 128,
+            window: WindowFunction::BlackmanHarris2,
+        };
+        let resampler = SincFixedIn::<f32>::new(ratio, 2.0, params, chunk_size, 2)
+            .context("Failed to create SincFixedIn capture resampler")?;
+        Ok(Self {
+            resampler,
+            chunk_size,
+            pending_l: VecDeque::with_capacity(chunk_size * 2),
+            pending_r: VecDeque::with_capacity(chunk_size * 2),
+            in_buf: [vec![0.0f32; chunk_size], vec![0.0f32; chunk_size]],
+            out_interleaved: Vec::with_capacity(chunk_size * 4),
+        })
+    }
+
+    fn push_and_resample(&mut self, stereo_in: &[f32], ring: &SampleRing) {
+        for frame in stereo_in.as_chunks::<2>().0 {
+            self.pending_l.push_back(frame[0]);
+            self.pending_r.push_back(frame[1]);
+        }
+        while self.pending_l.len() >= self.chunk_size {
+            for i in 0..self.chunk_size {
+                self.in_buf[0][i] = self.pending_l.pop_front().unwrap_or(0.0);
+                self.in_buf[1][i] = self.pending_r.pop_front().unwrap_or(0.0);
+            }
+            if let Ok(out) = self.resampler.process(&self.in_buf, None)
+                && out.len() >= 2
+            {
+                let frames = out[0].len().min(out[1].len());
+                self.out_interleaved.clear();
+                self.out_interleaved.reserve(frames * 2);
+                for i in 0..frames {
+                    self.out_interleaved.push(out[0][i]);
+                    self.out_interleaved.push(out[1][i]);
+                }
+                ring.push_interleaved(&self.out_interleaved);
+            }
+        }
+    }
+}
+
 unsafe fn run_capture_session(
     target: &CaptureTarget,
     ring: &SampleRing,
+    mic_routing: &AtomicU8,
     stop: &AtomicBool,
 ) -> Result<()> {
-    let (client, is_loopback) = match target {
+    let is_mic = matches!(target, CaptureTarget::Microphone { .. });
+    let (client, is_loopback, watched_pid) = match target {
         CaptureTarget::Microphone { device_id } => {
             let client = unsafe { open_capture_endpoint_client(device_id.as_deref())? };
-            (client, false)
+            (client, false, None)
         }
         CaptureTarget::SystemLoopback { exclude_self } => {
             if *exclude_self {
                 let self_pid = unsafe { GetCurrentProcessId() };
                 match activate_process_loopback_client(self_pid, false) {
-                    Ok(client) => (client, true),
+                    Ok(client) => (client, true, None),
                     Err(err) => {
                         debug!("Exclude-self process loopback unavailable ({err:#}), using standard system loopback");
                         let client = unsafe { open_default_endpoint_client(eRender)? };
-                        (client, true)
+                        (client, true, None)
                     }
                 }
             } else {
                 let client = unsafe { open_default_endpoint_client(eRender)? };
-                (client, true)
+                (client, true, None)
             }
         }
         CaptureTarget::ProcessLoopback { pid, exe_name } => {
             let resolved_pid = resolve_live_pid(*pid, exe_name)
                 .ok_or_else(|| anyhow!("target audio process '{exe_name}' not active yet"))?;
             let client = activate_process_loopback_client(resolved_pid, true)?;
-            (client, true)
+            (client, true, Some(resolved_pid))
+        }
+        CaptureTarget::GameGroup { exe_names } => {
+            let resolved_pid = crate::devices::resolve_live_game_pid(exe_names)
+                .ok_or_else(|| anyhow!("no saved game audio process active yet"))?;
+            let client = activate_process_loopback_client(resolved_pid, true)?;
+            (client, true, Some(resolved_pid))
         }
     };
 
-    // Standard 48 kHz stereo IEEE float; WASAPI AUTOCONVERTPCM resamples any hardware format cleanly.
-    let wave_fmt = WAVEFORMATEX {
-        wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
-        nChannels: AUDIO_CHANNELS as u16,
-        nSamplesPerSec: AUDIO_SAMPLE_RATE,
-        nAvgBytesPerSec: AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 4,
-        nBlockAlign: (AUDIO_CHANNELS * 4) as u16,
-        wBitsPerSample: 32,
-        cbSize: 0,
-    };
-
-    let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    if is_loopback {
-        flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
-    }
-
     // 40 ms shared buffer in 100-ns units
     let buffer_duration_100ns = 400_000i64;
+    let native_fmt: NativeCaptureFormat;
+    let mut resampler: Option<CaptureResampler> = None;
+
     // SAFETY: Standard WASAPI shared-mode event-driven initialization on validated IAudioClient.
     unsafe {
-        client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                flags,
-                buffer_duration_100ns,
-                0,
-                &wave_fmt,
-                None,
-            )
-            .context("IAudioClient::Initialize failed")?;
+        if is_mic {
+            let mix_ptr = client
+                .GetMixFormat()
+                .context("IAudioClient::GetMixFormat(mic) failed")?;
+            let init_res = (|| -> Result<NativeCaptureFormat> {
+                let fmt = detect_native_format(&*mix_ptr)?;
+                debug!(
+                    "Microphone native WASAPI mix format: {} Hz, {} ch, {:?}",
+                    fmt.sample_rate, fmt.channels, fmt.encoding
+                );
+                client
+                    .Initialize(
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                        buffer_duration_100ns,
+                        0,
+                        mix_ptr,
+                        None,
+                    )
+                    .context("IAudioClient::Initialize(mic native) failed")?;
+                Ok(fmt)
+            })();
+            CoTaskMemFree(Some(mix_ptr.cast()));
+            native_fmt = init_res?;
+            if native_fmt.sample_rate != AUDIO_SAMPLE_RATE {
+                resampler = Some(CaptureResampler::new(
+                    native_fmt.sample_rate,
+                    AUDIO_SAMPLE_RATE,
+                )?);
+            }
+        } else {
+            // Loopback / Process Loopback: 48 kHz stereo IEEE float via WASAPI AUTOCONVERTPCM.
+            let wave_fmt = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+                nChannels: AUDIO_CHANNELS as u16,
+                nSamplesPerSec: AUDIO_SAMPLE_RATE,
+                nAvgBytesPerSec: AUDIO_SAMPLE_RATE * AUDIO_CHANNELS * 4,
+                nBlockAlign: (AUDIO_CHANNELS * 4) as u16,
+                wBitsPerSample: 32,
+                cbSize: 0,
+            };
+
+            let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            if is_loopback {
+                flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+            }
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    flags,
+                    buffer_duration_100ns,
+                    0,
+                    &wave_fmt,
+                    None,
+                )
+                .context("IAudioClient::Initialize failed")?;
+            native_fmt = NativeCaptureFormat {
+                sample_rate: AUDIO_SAMPLE_RATE,
+                channels: AUDIO_CHANNELS as usize,
+                block_align: (AUDIO_CHANNELS * 4) as usize,
+                encoding: SampleEncoding::Float32,
+            };
+        }
 
         let event = CreateEventW(None, false, false, PCWSTR::null())
             .context("CreateEventW(WASAPI) failed")?;
@@ -251,10 +556,20 @@ unsafe fn run_capture_session(
             return Err(err).context("IAudioClient::Start failed");
         }
 
+        let proc_handle = watched_pid.and_then(|p| OpenProcess(PROCESS_SYNCHRONIZE, false, p).ok());
+        let mut stereo_scratch: Vec<f32> = Vec::with_capacity(2048);
         let mut loop_result = Ok(());
         while !stop.load(Ordering::Relaxed) {
             let wait = WaitForSingleObject(event, 40);
             if wait != WAIT_OBJECT_0 {
+                // If the target root process exited (e.g. Chrome/Spotify closed and reopened),
+                // exit this session so `capture_thread_loop` re-attaches to the new PID.
+                if let Some(h) = proc_handle
+                    && WaitForSingleObject(h, 0) == WAIT_OBJECT_0
+                {
+                    loop_result = Err(anyhow!("target audio process exited; reattaching"));
+                    break;
+                }
                 // Silent idle period on loopback devices is normal when no app plays audio.
                 continue;
             }
@@ -286,14 +601,32 @@ unsafe fn run_capture_session(
 
                 if num_frames > 0 {
                     if (pkt_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
-                        ring.push_silence(num_frames as usize);
+                        let out_frames = if native_fmt.sample_rate == AUDIO_SAMPLE_RATE {
+                            num_frames as usize
+                        } else {
+                            ((num_frames as u64 * AUDIO_SAMPLE_RATE as u64)
+                                / native_fmt.sample_rate as u64)
+                                .max(1) as usize
+                        };
+                        ring.push_silence(out_frames);
                     } else {
-                        let sample_count = (num_frames as usize) * (AUDIO_CHANNELS as usize);
-                        let slice = std::slice::from_raw_parts(
-                            data_ptr.cast::<f32>(),
-                            sample_count,
+                        let routing = if is_mic {
+                            decode_routing(mic_routing.load(Ordering::Relaxed))
+                        } else {
+                            MicInputRouting::Auto
+                        };
+                        convert_packet_to_stereo(
+                            data_ptr,
+                            num_frames as usize,
+                            native_fmt,
+                            routing,
+                            &mut stereo_scratch,
                         );
-                        ring.push_interleaved(slice);
+                        if let Some(rs) = resampler.as_mut() {
+                            rs.push_and_resample(&stereo_scratch, ring);
+                        } else {
+                            ring.push_interleaved(&stereo_scratch);
+                        }
                     }
                 }
 
@@ -308,6 +641,9 @@ unsafe fn run_capture_session(
         }
 
         let _ = client.Stop();
+        if let Some(h) = proc_handle {
+            let _ = CloseHandle(h);
+        }
         let _ = CloseHandle(event);
         loop_result
     }
@@ -323,16 +659,18 @@ unsafe fn open_capture_endpoint_client(device_id: Option<&str>) -> Result<IAudio
             && !id.is_empty()
         {
             let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
-            match enumerator.GetDevice(PCWSTR(wide.as_ptr())) {
-                Ok(device) => {
-                    return device
-                        .Activate(CLSCTX_ALL, None)
-                        .context("IMMDevice::Activate::<IAudioClient> (selected mic) failed");
-                }
-                Err(err) => {
-                    warn!("Configured microphone '{id}' unavailable ({err:?}); falling back to default");
-                }
+            let device = enumerator
+                .GetDevice(PCWSTR(wide.as_ptr()))
+                .with_context(|| format!("Configured microphone '{id}' unavailable; waiting for reconnect"))?;
+            let state = device.GetState().unwrap_or(DEVICE_STATE(0));
+            if state != DEVICE_STATE_ACTIVE {
+                return Err(anyhow!(
+                    "Configured microphone '{id}' not active (state={state:?}); waiting for reconnect"
+                ));
             }
+            return device
+                .Activate(CLSCTX_ALL, None)
+                .context("IMMDevice::Activate::<IAudioClient> (selected mic) failed");
         }
         let device = enumerator
             .GetDefaultAudioEndpoint(eCapture, eConsole)
@@ -466,11 +804,8 @@ pub fn activate_process_loopback_client(pid: u32, include_target: bool) -> Resul
 }
 
 fn resolve_live_pid(pid_hint: u32, exe_name: &str) -> Option<u32> {
-    if pid_hint != 0
-        && crate::devices::query_exe_basename(pid_hint)
-            .is_some_and(|name| name.eq_ignore_ascii_case(exe_name))
-    {
-        return Some(pid_hint);
+    if let Some(root_pid) = crate::devices::resolve_root_pid_for_exe(pid_hint, exe_name) {
+        return Some(root_pid);
     }
     crate::devices::enumerate_audio_apps()
         .into_iter()
@@ -498,11 +833,12 @@ mod tests {
 
         let mut drained = vec![0.0f32; MAX_RING_SAMPLES + 128];
         ring.pop_into(&mut drained);
-        // First MAX_RING_SAMPLES must be alternating (1.0, -1.0); remainder zero-filled.
+        // First MAX_RING_SAMPLES must be alternating (1.0, -1.0); remainder smoothly decays toward 0.0.
         assert_eq!(drained[0], 1.0);
         assert_eq!(drained[1], -1.0);
         assert_eq!(drained[MAX_RING_SAMPLES - 2], 1.0);
         assert_eq!(drained[MAX_RING_SAMPLES - 1], -1.0);
-        assert_eq!(drained[MAX_RING_SAMPLES], 0.0);
+        assert!((drained[MAX_RING_SAMPLES] - 0.85).abs() < 1e-5);
+        assert!(drained.last().copied().unwrap().abs() < 1e-3);
     }
 }

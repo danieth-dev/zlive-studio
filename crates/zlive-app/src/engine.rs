@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
@@ -15,8 +15,8 @@ use zlive_capture::{
     enumerate_windows,
 };
 use zlive_core::{
-    CanvasKind, EngineTelemetry, HORIZONTAL_HEIGHT, HORIZONTAL_WIDTH, Layer, RecordMode,
-    SourceKind, StudioConfig, VERTICAL_HEIGHT, VERTICAL_WIDTH, VideoCodec, ViewportMode,
+    CanvasKind, DestinationConfig, EngineTelemetry, Layer,
+    RecordMode, SourceKind, StudioConfig, VideoCodec, ViewportMode,
 };
 use zlive_encode::{
     HardwareVideoEncoder, RateControlMode, RecordingStats, RecordingWriter, ReplayBufferStats,
@@ -39,8 +39,11 @@ pub struct EngineSnapshot {
     pub displays: Vec<DisplayInfo>,
     pub windows: Vec<WindowInfo>,
     pub webcams: Vec<WebcamInfo>,
+    pub spouts: Vec<String>,
     pub layer_sizes: HashMap<String, [f32; 2]>,
+    pub offline_layer_ids: HashSet<String>,
     pub status_banner: Option<String>,
+    pub status_banner_seq: u64,
 }
 
 pub enum EngineCommand {
@@ -69,6 +72,16 @@ pub enum EngineCommand {
         config: Box<StudioConfig>,
     },
     StopStreaming,
+    SyncStreamDestinations {
+        destinations: Vec<DestinationConfig>,
+    },
+    ReconnectDestination {
+        id: String,
+    },
+    SetWindowState {
+        focused: bool,
+        minimized: bool,
+    },
 }
 
 /// Dedicated real-time 60.00 Hz video engine running WGC Capture, Dual HLSL Compositor,
@@ -76,7 +89,7 @@ pub enum EngineCommand {
 /// RTMP/RTMPS multistream fan-out on its own thread paced by `HighResFramePacer`.
 pub struct VideoEngineHandle {
     cmd_tx: mpsc::Sender<EngineCommand>,
-    snapshot: Arc<RwLock<EngineSnapshot>>,
+    snapshot: Arc<RwLock<Arc<EngineSnapshot>>>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -93,10 +106,12 @@ impl VideoEngineHandle {
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let snapshot = Arc::new(RwLock::new(EngineSnapshot {
+        let gpu_name = gpu.adapter_info().name.clone();
+        let gpu_vram_mb = gpu.adapter_info().dedicated_vram_mb;
+        let snapshot = Arc::new(RwLock::new(Arc::new(EngineSnapshot {
             telemetry: EngineTelemetry {
-                gpu_name: gpu.adapter_info().name.clone(),
-                gpu_vram_mb: gpu.adapter_info().dedicated_vram_mb,
+                gpu_name,
+                gpu_vram_mb,
                 compositor_fps: initial_config.stream_profile.fps as f32,
                 process_ram_mb: query_process_ram_mb(),
                 ..Default::default()
@@ -107,9 +122,12 @@ impl VideoEngineHandle {
             displays: enumerate_displays(),
             windows: enumerate_windows(),
             webcams: enumerate_webcams(),
+            spouts: zlive_capture::enumerate_spout_senders(),
             layer_sizes: HashMap::new(),
+            offline_layer_ids: HashSet::new(),
             status_banner: None,
-        }));
+            status_banner_seq: 0,
+        })));
 
         let initial_layers = initial_config
             .active_scene()
@@ -155,10 +173,10 @@ impl VideoEngineHandle {
         let _ = self.cmd_tx.send(cmd);
     }
 
-    pub fn snapshot(&self) -> EngineSnapshot {
+    pub fn snapshot(&self) -> Arc<EngineSnapshot> {
         self.snapshot
             .read()
-            .map(|g| g.clone())
+            .map(|g| Arc::clone(&*g))
             .unwrap_or_default()
     }
 }
@@ -181,10 +199,45 @@ enum ReplayVideoSource {
     SharedFromRecording,
 }
 
+struct WallClockPts {
+    started_at: Instant,
+    last_pts_100ns: i64,
+    nominal_dur_100ns: i64,
+}
+
+impl WallClockPts {
+    fn new(fps: u32) -> Self {
+        Self {
+            started_at: Instant::now(),
+            last_pts_100ns: -1,
+            nominal_dur_100ns: (10_000_000i64 / fps.max(1) as i64).max(1),
+        }
+    }
+
+    /// Wall-clock-anchored video timestamps so compositor FPS drops never drift behind real-time 48 kHz audio.
+    fn next(&mut self) -> (i64, i64) {
+        let raw_pts = (self.started_at.elapsed().as_nanos() / 100) as i64;
+        let pts = if self.last_pts_100ns < 0 {
+            0
+        } else {
+            // Keep DTS/PTS strictly monotonic by >= 1 ms so FLV/RTMP millisecond timestamps never collide.
+            raw_pts.max(self.last_pts_100ns + 10_000)
+        };
+        let dur = if self.last_pts_100ns < 0 {
+            self.nominal_dur_100ns
+        } else {
+            (pts - self.last_pts_100ns).max(1)
+        };
+        self.last_pts_100ns = pts;
+        (pts, dur)
+    }
+}
+
 struct ActiveReplayBuffer {
+    canvas: CanvasKind,
     video_source: ReplayVideoSource,
     writer: ReplayBufferWriter,
-    fps: u32,
+    pts_clock: WallClockPts,
     frame_index: u64,
     gop_frames: u64,
     force_idr_next: bool,
@@ -193,26 +246,47 @@ struct ActiveReplayBuffer {
 
 enum RecordingVideoSource {
     Dedicated(HardwareVideoEncoder),
-    /// Reuses the Horizontal stream encoder's packets directly (zero extra NVENC session).
+    /// Reuses the matching canvas stream encoder's packets directly (zero extra NVENC session).
     SharedFromStream,
 }
 
-struct ActiveRecording {
+struct RecordingTrack {
+    canvas: CanvasKind,
     video_source: RecordingVideoSource,
     writer: RecordingWriter,
-    fps: u32,
+    pts_clock: WallClockPts,
     frame_index: u64,
     gop_frames: u64,
     force_idr_next: bool,
     fallback_enc_cfg: VideoEncoderConfig,
 }
 
+struct ActiveRecording {
+    tracks: Vec<RecordingTrack>,
+}
+
 impl ActiveRecording {
-    fn cfr_pts_and_dur(fps: u32, frame_index: u64) -> (i64, i64) {
-        let fps = fps.max(1) as u128;
-        let pts = ((frame_index as u128 * 10_000_000) / fps) as i64;
-        let next_pts = (((frame_index + 1) as u128 * 10_000_000) / fps) as i64;
-        (pts, (next_pts - pts).max(1))
+    fn saved_names(&self) -> String {
+        self.tracks
+            .iter()
+            .filter_map(|t| t.writer.path().file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+
+    fn stats(&self) -> RecordingStats {
+        let mut combined = RecordingStats::default();
+        for t in &self.tracks {
+            let s = t.writer.stats();
+            combined.active |= s.active;
+            combined.elapsed_secs = combined.elapsed_secs.max(s.elapsed_secs);
+            combined.bytes_written = combined.bytes_written.saturating_add(s.bytes_written);
+            if combined.last_error.is_none() {
+                combined.last_error = s.last_error;
+            }
+        }
+        combined
     }
 }
 
@@ -226,18 +300,15 @@ struct ActiveStreaming {
     manager: MultistreamManager,
     enc_h: Option<StreamEncoderSlot>,
     enc_v: Option<StreamEncoderSlot>,
+    active_dests: HashMap<String, DestinationConfig>,
     fps: u32,
+    keyframe_secs: u32,
+    requested_codec: VideoCodec,
+    h_bitrate: u32,
+    v_bitrate: u32,
+    pts_clock: WallClockPts,
     frame_index: u64,
     gop_frames: u64,
-}
-
-impl ActiveStreaming {
-    fn next_cfr_pts_and_dur(&self) -> (i64, i64) {
-        let fps = self.fps.max(1) as u128;
-        let pts = ((self.frame_index as u128 * 10_000_000) / fps) as i64;
-        let next_pts = (((self.frame_index + 1) as u128 * 10_000_000) / fps) as i64;
-        (pts, (next_pts - pts).max(1))
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -253,7 +324,7 @@ fn engine_thread_loop(
     mut game_mode: bool,
     mut viewport_mode: ViewportMode,
     cmd_rx: mpsc::Receiver<EngineCommand>,
-    snapshot: Arc<RwLock<EngineSnapshot>>,
+    snapshot: Arc<RwLock<Arc<EngineSnapshot>>>,
     stop: Arc<AtomicBool>,
 ) {
     set_current_thread_high_priority();
@@ -266,22 +337,37 @@ fn engine_thread_loop(
     let mut nv12_h_index = 0usize;
     let mut nv12_v_index = 0usize;
 
+    let gpu_name = gpu.adapter_info().name.clone();
+    let gpu_vram_mb = gpu.adapter_info().dedicated_vram_mb;
     let mut last_tick_stats = Instant::now();
     let mut frames_in_window = 0u32;
     let mut gpu_ms_accum = 0.0f32;
+    let mut last_fps_now = target_fps as f32;
+    let mut last_avg_gpu_ms = 0.0f32;
     let mut prev_rec_bytes = 0u64;
     let mut last_record_kbps = 0u32;
     let mut dropped_recording_total = 0u64;
     let mut status_banner: Option<String> = None;
+    let mut published_banner: Option<String> = None;
+    let mut published_banner_seq = 0u64;
     let mut sizes_dirty = true;
+    let mut window_focused = true;
+    let mut window_minimized = false;
+    let mut last_perf_log = Instant::now();
+    let mut last_perf_mode = "";
 
-    let frame_period = |fps: u32, active_pipeline: bool, gm: bool| -> Duration {
-        if active_pipeline || !gm {
-            Duration::from_nanos(1_000_000_000 / fps.clamp(30, 120) as u64)
-        } else {
-            Duration::from_millis(100) // ~10 Hz low-GPU idle in Game Mode when neither streaming nor recording
-        }
-    };
+    let frame_period =
+        |fps: u32, active_pipeline: bool, gm: bool, minimized: bool| -> Duration {
+            if active_pipeline {
+                Duration::from_nanos(1_000_000_000 / fps.clamp(30, 120) as u64)
+            } else if minimized {
+                Duration::from_millis(250) // ~4 Hz idle when minimized without active outputs
+            } else if gm {
+                Duration::from_millis(100) // ~10 Hz low-GPU idle in Game Mode
+            } else {
+                Duration::from_nanos(1_000_000_000 / fps.clamp(30, 120) as u64)
+            }
+        };
 
     let mut next_tick = Instant::now();
 
@@ -305,24 +391,11 @@ fn engine_thread_loop(
                     compositor.trigger_fade_transition(&gpu, duration_ms);
                 }
                 EngineCommand::RefreshCaptures => {
-                    captures.refresh_sources();
-                    if let Ok(mut g) = snapshot.write() {
-                        g.displays = captures.displays().to_vec();
-                        g.windows = captures.windows().to_vec();
-                        g.webcams = captures.webcams().to_vec();
-                    }
+                    captures.request_refresh_sources();
                 }
                 EngineCommand::StopRecording => {
                     if let Some(rec) = recording.take() {
-                        audio_engine.detach_recording_tap();
-                        let fname = rec
-                            .writer
-                            .path()
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        drop(rec);
-                        promote_replay_if_shared(&gpu, replay.as_mut());
+                        let fname = stop_recording_clean(&gpu, &audio_engine, rec, replay.as_mut());
                         prev_rec_bytes = 0;
                         last_record_kbps = 0;
                         status_banner = Some(format!("Guardado: {fname}"));
@@ -330,15 +403,7 @@ fn engine_thread_loop(
                 }
                 EngineCommand::ToggleRecording { config } => {
                     if let Some(rec) = recording.take() {
-                        audio_engine.detach_recording_tap();
-                        let fname = rec
-                            .writer
-                            .path()
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        drop(rec);
-                        promote_replay_if_shared(&gpu, replay.as_mut());
+                        let fname = stop_recording_clean(&gpu, &audio_engine, rec, replay.as_mut());
                         prev_rec_bytes = 0;
                         last_record_kbps = 0;
                         status_banner = Some(format!("Guardado: {fname}"));
@@ -384,7 +449,8 @@ fn engine_thread_loop(
                 }
                 EngineCommand::SaveReplayClip { output_dir } => {
                     if let Some(rb) = replay.as_ref() {
-                        let clip_path = next_clip_path(&output_dir);
+                        let clip_path =
+                            next_clip_path(&output_dir, rb.canvas == CanvasKind::Vertical);
                         match rb.writer.save_clip(clip_path) {
                             Ok(()) => {
                                 status_banner = Some("Guardando clip...".to_string());
@@ -431,19 +497,55 @@ fn engine_thread_loop(
                         }
                     }
                 }
+                EngineCommand::SyncStreamDestinations { destinations } => {
+                    if let Some(st) = streaming.as_mut()
+                        && let Some(msg) = sync_live_destinations(&gpu, st, &destinations)
+                    {
+                        status_banner = Some(msg);
+                    }
+                }
+                EngineCommand::ReconnectDestination { id } => {
+                    if let Some(st) = streaming.as_mut() {
+                        st.manager.reconnect_now(&id);
+                        if let Some(dest) = st.active_dests.get(&id) {
+                            status_banner = Some(format!("Reconectando {}...", dest.name));
+                        }
+                    }
+                }
+                EngineCommand::SetWindowState { focused, minimized } => {
+                    if window_minimized && !minimized {
+                        next_tick = Instant::now();
+                    }
+                    window_focused = focused;
+                    window_minimized = minimized;
+                }
             }
         }
 
-        // 2. Capture (WGC) + Dual Composite (skip unused 9:16 when 16:9-only/Game Mode) + Zero-Copy NV12 + NVENC
+        // 2. Capture (WGC) + Dual Composite (skip unused 9:16 when 16:9-only/Game Mode, and skip
+        //    compositing altogether when minimized without active recording/replay/stream).
         let work_start = Instant::now();
-        let need_v_nv12 = streaming.as_ref().is_some_and(|s| s.enc_v.is_some());
+        let active_pipeline = recording.is_some() || replay.is_some() || streaming.is_some();
+        let need_v_nv12 = recording
+            .as_ref()
+            .is_some_and(|r| r.tracks.iter().any(|t| t.canvas == CanvasKind::Vertical))
+            || replay
+                .as_ref()
+                .is_some_and(|r| r.canvas == CanvasKind::Vertical)
+            || streaming.as_ref().is_some_and(|s| s.enc_v.is_some());
         let render_vertical =
             need_v_nv12 || (!game_mode && viewport_mode != ViewportMode::HorizontalOnly);
-        captures.sync_and_poll(&gpu, &layers);
-        composite_scene(&gpu, &mut compositor, &captures, &layers, render_vertical);
+        if active_pipeline || !window_minimized {
+            captures.sync_and_poll(&gpu, &layers);
+            composite_scene(&gpu, &mut compositor, &captures, &layers, render_vertical);
+        }
 
-        let need_h_nv12 = recording.is_some()
-            || replay.is_some()
+        let need_h_nv12 = recording
+            .as_ref()
+            .is_some_and(|r| r.tracks.iter().any(|t| t.canvas == CanvasKind::Horizontal))
+            || replay
+                .as_ref()
+                .is_some_and(|r| r.canvas == CanvasKind::Horizontal)
             || streaming.as_ref().is_some_and(|s| s.enc_h.is_some());
 
         let h_surface = if need_h_nv12 {
@@ -464,10 +566,11 @@ fn engine_thread_loop(
             None
         };
 
-        // 2a. Stream Encoding (True-CFR integer clock + frame-counted aligned GOPs + 2 B-frames)
+        // 2a. Stream Encoding (wall-clock-anchored timestamps + frame-counted aligned GOPs + 2 B-frames)
         let mut shared_h_stream_pkts: Vec<zlive_encode::EncodedVideoPacket> = Vec::new();
+        let mut shared_v_stream_pkts: Vec<zlive_encode::EncodedVideoPacket> = Vec::new();
         if let Some(st) = streaming.as_mut() {
-            let (pts_100ns, duration_100ns) = st.next_cfr_pts_and_dur();
+            let (pts_100ns, duration_100ns) = st.pts_clock.next();
             let gop_idr = st.frame_index % st.gop_frames == 0;
             let mut submitted_any = false;
 
@@ -512,6 +615,7 @@ fn engine_thread_loop(
                         submitted_any = true;
                         for pkt in pkts {
                             st.manager.push_video(CanvasKind::Vertical, &pkt);
+                            shared_v_stream_pkts.push(pkt);
                         }
                     }
                     Err(err) => {
@@ -529,65 +633,80 @@ fn engine_thread_loop(
 
         // 2b. Recording Encoding (True CFR 60.000 fps Dedicated CQP or Shared Eco bitstream)
         let mut shared_rec_pkts: Vec<zlive_encode::EncodedVideoPacket> = Vec::new();
-        let replay_shares_rec = matches!(
-            replay.as_ref().map(|r| &r.video_source),
-            Some(ReplayVideoSource::SharedFromRecording)
-        );
+        let replay_canvas = replay
+            .as_ref()
+            .filter(|r| matches!(r.video_source, ReplayVideoSource::SharedFromRecording))
+            .map(|r| r.canvas);
         if let Some(rec) = recording.as_mut() {
-            match &mut rec.video_source {
-                RecordingVideoSource::SharedFromStream => {
-                    for mut pkt in shared_h_stream_pkts {
-                        let (rec_dts, rec_dur) =
-                            ActiveRecording::cfr_pts_and_dur(rec.fps, rec.frame_index);
-                        let cts = (pkt.pts_100ns - pkt.dts_100ns).max(0);
-                        pkt.dts_100ns = rec_dts;
-                        pkt.pts_100ns = rec_dts.saturating_add(cts);
-                        pkt.duration_100ns = rec_dur;
-                        rec.frame_index += 1;
-                        if replay_shares_rec {
-                            shared_rec_pkts.push(pkt.clone());
-                        }
-                        if !rec.writer.try_send_video(pkt) {
-                            dropped_recording_total += 1;
-                            if let Some(st) = streaming.as_mut()
-                                && let Some(slot_h) = st.enc_h.as_mut()
-                            {
-                                slot_h.force_idr_next = true;
+            let mut opt_h_pkts = Some(shared_h_stream_pkts);
+            let mut opt_v_pkts = Some(shared_v_stream_pkts);
+            for track in &mut rec.tracks {
+                let share_with_replay = replay_canvas == Some(track.canvas);
+                match &mut track.video_source {
+                    RecordingVideoSource::SharedFromStream => {
+                        let stream_pkts = match track.canvas {
+                            CanvasKind::Horizontal => opt_h_pkts.take().unwrap_or_default(),
+                            CanvasKind::Vertical => opt_v_pkts.take().unwrap_or_default(),
+                        };
+                        for mut pkt in stream_pkts {
+                            let (rec_dts, rec_dur) = track.pts_clock.next();
+                            let cts = (pkt.pts_100ns - pkt.dts_100ns).max(0);
+                            pkt.dts_100ns = rec_dts;
+                            pkt.pts_100ns = rec_dts.saturating_add(cts);
+                            pkt.duration_100ns = rec_dur;
+                            track.frame_index += 1;
+                            if share_with_replay {
+                                shared_rec_pkts.push(pkt.clone());
                             }
-                        }
-                    }
-                }
-                RecordingVideoSource::Dedicated(encoder) => {
-                    if let Some(surf_h) = h_surface {
-                        let (pts_100ns, duration_100ns) =
-                            ActiveRecording::cfr_pts_and_dur(rec.fps, rec.frame_index);
-                        let force_idr =
-                            rec.force_idr_next || (rec.frame_index % rec.gop_frames == 0);
-                        rec.force_idr_next = false;
-
-                        match encoder.encode_nv12_surface(
-                            &gpu,
-                            surf_h,
-                            pts_100ns,
-                            duration_100ns,
-                            force_idr,
-                        ) {
-                            Ok(pkts) => {
-                                rec.frame_index += 1;
-                                for pkt in pkts {
-                                    if replay_shares_rec {
-                                        shared_rec_pkts.push(pkt.clone());
-                                    }
-                                    if !rec.writer.try_send_video(pkt) {
-                                        dropped_recording_total += 1;
-                                        rec.force_idr_next = true;
+                            if !track.writer.try_send_video(pkt) {
+                                dropped_recording_total += 1;
+                                if let Some(st) = streaming.as_mut() {
+                                    let slot = match track.canvas {
+                                        CanvasKind::Horizontal => st.enc_h.as_mut(),
+                                        CanvasKind::Vertical => st.enc_v.as_mut(),
+                                    };
+                                    if let Some(s) = slot {
+                                        s.force_idr_next = true;
                                     }
                                 }
                             }
-                            Err(err) => {
-                                warn!("NVENC recording encode error: {err:#}");
-                                status_banner = Some(format!("Error encoder: {err}"));
-                                rec.force_idr_next = true;
+                        }
+                    }
+                    RecordingVideoSource::Dedicated(encoder) => {
+                        let target_surf = match track.canvas {
+                            CanvasKind::Horizontal => h_surface,
+                            CanvasKind::Vertical => v_surface,
+                        };
+                        if let Some(surf) = target_surf {
+                            let (pts_100ns, duration_100ns) = track.pts_clock.next();
+                            let force_idr = track.force_idr_next
+                                || (track.frame_index % track.gop_frames == 0);
+                            track.force_idr_next = false;
+
+                            match encoder.encode_nv12_surface(
+                                &gpu,
+                                surf,
+                                pts_100ns,
+                                duration_100ns,
+                                force_idr,
+                            ) {
+                                Ok(pkts) => {
+                                    track.frame_index += 1;
+                                    for pkt in pkts {
+                                        if share_with_replay {
+                                            shared_rec_pkts.push(pkt.clone());
+                                        }
+                                        if !track.writer.try_send_video(pkt) {
+                                            dropped_recording_total += 1;
+                                            track.force_idr_next = true;
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!("NVENC recording encode error: {err:#}");
+                                    status_banner = Some(format!("Error encoder: {err}"));
+                                    track.force_idr_next = true;
+                                }
                             }
                         }
                     }
@@ -604,16 +723,19 @@ fn engine_thread_loop(
                     }
                 }
                 ReplayVideoSource::Dedicated(encoder) => {
-                    if let Some(surf_h) = h_surface {
-                        let (pts_100ns, duration_100ns) =
-                            ActiveRecording::cfr_pts_and_dur(rb.fps, rb.frame_index);
+                    let target_surf = match rb.canvas {
+                        CanvasKind::Horizontal => h_surface,
+                        CanvasKind::Vertical => v_surface,
+                    };
+                    if let Some(surf) = target_surf {
+                        let (pts_100ns, duration_100ns) = rb.pts_clock.next();
                         let force_idr =
                             rb.force_idr_next || (rb.frame_index % rb.gop_frames == 0);
                         rb.force_idr_next = false;
 
                         match encoder.encode_nv12_surface(
                             &gpu,
-                            surf_h,
+                            surf,
                             pts_100ns,
                             duration_100ns,
                             force_idr,
@@ -637,14 +759,15 @@ fn engine_thread_loop(
         gpu_ms_accum += work_start.elapsed().as_secs_f32() * 1000.0;
         frames_in_window += 1;
 
-        // 3. Publish live snapshot every ~250 ms (or right after command/scene updates)
+        // 3. Publish live snapshot every ~250 ms (or right after command/scene/source updates)
+        let sources_refreshed = captures.poll_async_refreshes();
         let stat_elapsed = last_tick_stats.elapsed();
         let window_ready = stat_elapsed >= Duration::from_millis(250);
-        if window_ready || status_banner.is_some() || sizes_dirty {
+        if window_ready || status_banner.is_some() || sizes_dirty || sources_refreshed {
             sizes_dirty = false;
             let rec_stats = recording
                 .as_ref()
-                .map(|r| r.writer.stats())
+                .map(ActiveRecording::stats)
                 .unwrap_or_default();
             let replay_stats = replay
                 .as_ref()
@@ -671,18 +794,19 @@ fn engine_thread_loop(
                 frames_in_window = 0;
                 gpu_ms_accum = 0.0;
                 last_tick_stats = Instant::now();
+                last_fps_now = f;
+                last_avg_gpu_ms = avg;
                 (f, avg)
             } else {
-                snapshot
-                    .read()
-                    .map(|g| (g.telemetry.compositor_fps, g.telemetry.gpu_frame_ms))
-                    .unwrap_or((target_fps as f32, 0.0))
+                (last_fps_now, last_avg_gpu_ms)
             };
 
-            let active_sessions = u32::from(matches!(
-                recording.as_ref().map(|r| &r.video_source),
-                Some(RecordingVideoSource::Dedicated(_))
-            )) + u32::from(matches!(
+            let active_sessions = recording.as_ref().map_or(0, |r| {
+                r.tracks
+                    .iter()
+                    .filter(|t| matches!(t.video_source, RecordingVideoSource::Dedicated(_)))
+                    .count() as u32
+            }) + u32::from(matches!(
                 replay.as_ref().map(|r| &r.video_source),
                 Some(ReplayVideoSource::Dedicated(_))
             )) + streaming.as_ref().map_or(0, |s| {
@@ -690,40 +814,95 @@ fn engine_thread_loop(
             });
 
             let mut layer_sizes = HashMap::with_capacity(layers.len());
+            let mut offline_layer_ids = HashSet::new();
             for layer in &layers {
                 if let Some(sz) = captures.resolve_layer_size(&layer.kind) {
                     layer_sizes.insert(layer.id.clone(), sz);
                 }
+                let is_visible = layer.horizontal.visible || layer.vertical.visible;
+                if is_visible
+                    && !matches!(layer.kind, SourceKind::SolidColor { .. })
+                    && captures.resolve_layer_texture(&layer.kind).0.is_none()
+                {
+                    offline_layer_ids.insert(layer.id.clone());
+                }
             }
 
+            let ram_mb = query_process_ram_mb();
+            let perf_mode = if active_pipeline {
+                "active"
+            } else if window_minimized {
+                "minimized_idle"
+            } else if game_mode {
+                "game_mode_10hz"
+            } else {
+                "preview_60hz"
+            };
+            if perf_mode != last_perf_mode || last_perf_log.elapsed() >= Duration::from_secs(10) {
+                last_perf_mode = perf_mode;
+                last_perf_log = Instant::now();
+                info!(
+                    target: "zlive_perf",
+                    mode = perf_mode,
+                    compositor_fps = format_args!("{fps_now:.1}"),
+                    gpu_frame_ms = format_args!("{:.2}", avg_gpu_ms.min(99.9)),
+                    ram_mb,
+                    nvenc_sessions = active_sessions,
+                    focused = window_focused,
+                    minimized = window_minimized,
+                    "Engine performance snapshot"
+                );
+            }
+
+            if let Some(msg) = status_banner.take() {
+                published_banner = Some(msg);
+                published_banner_seq = published_banner_seq.wrapping_add(1);
+            }
+
+            let next_snap = Arc::new(EngineSnapshot {
+                telemetry: EngineTelemetry {
+                    gpu_name: gpu_name.clone(),
+                    gpu_vram_mb,
+                    compositor_fps: fps_now,
+                    gpu_frame_ms: avg_gpu_ms.min(99.9),
+                    process_ram_mb: ram_mb,
+                    dropped_frames: dropped_recording_total + stream_stats.total_dropped_frames,
+                    active_nvenc_sessions: active_sessions,
+                    stream_kbps: stream_stats.total_kbps,
+                    record_kbps: last_record_kbps,
+                    ..Default::default()
+                },
+                recording_stats: rec_stats,
+                replay_stats,
+                stream_stats,
+                displays: captures.displays().to_vec(),
+                windows: captures.windows().to_vec(),
+                webcams: captures.webcams().to_vec(),
+                spouts: captures.spouts().to_vec(),
+                layer_sizes,
+                offline_layer_ids,
+                status_banner: published_banner.clone(),
+                status_banner_seq: published_banner_seq,
+            });
             if let Ok(mut g) = snapshot.write() {
-                g.telemetry.compositor_fps = fps_now;
-                g.telemetry.gpu_frame_ms = avg_gpu_ms.min(99.9);
-                g.telemetry.process_ram_mb = query_process_ram_mb();
-                g.telemetry.dropped_frames =
-                    dropped_recording_total + stream_stats.total_dropped_frames;
-                g.telemetry.active_nvenc_sessions = active_sessions;
-                g.telemetry.stream_kbps = stream_stats.total_kbps;
-                g.telemetry.record_kbps = last_record_kbps;
-                g.recording_stats = rec_stats;
-                g.replay_stats = replay_stats;
-                g.stream_stats = stream_stats;
-                g.displays = captures.displays().to_vec();
-                g.windows = captures.windows().to_vec();
-                g.webcams = captures.webcams().to_vec();
-                g.layer_sizes = layer_sizes;
-                if let Some(msg) = status_banner.take() {
-                    g.status_banner = Some(msg);
-                }
+                *g = next_snap;
             }
         }
 
         // 4. Precision High-Res Waitable Timer pacing locked to exact target FPS phase grid
-        let active_pipeline = recording.is_some() || replay.is_some() || streaming.is_some();
-        let period = frame_period(target_fps, active_pipeline, game_mode);
+        let period = frame_period(
+            target_fps,
+            active_pipeline,
+            game_mode,
+            window_minimized,
+        );
         next_tick += period;
         let now = Instant::now();
         if next_tick > now {
+            let max_tick = now + period;
+            if next_tick > max_tick {
+                next_tick = max_tick;
+            }
             let wait = next_tick - now;
             if let Some(p) = &pacer {
                 p.sleep(wait);
@@ -781,21 +960,192 @@ fn stop_streaming_clean(
     }
 
     audio_engine.detach_stream_tap();
-    // If Eco recording was sharing the Horizontal stream encoder, seamlessly transfer ownership
+    // If Eco recording was sharing a stream encoder, seamlessly transfer ownership
     // of that live encoder into the recording so recording continues with 0 dropped frames!
-    if let Some(rec) = recording
-        && matches!(rec.video_source, RecordingVideoSource::SharedFromStream)
-    {
-        if let Some(slot_h) = streaming.enc_h.take() {
-            rec.video_source = RecordingVideoSource::Dedicated(slot_h.encoder);
-            rec.force_idr_next = true;
-            info!("Transferred Horizontal stream encoder seamlessly to active Eco recording");
-        } else if let Ok(fallback) = HardwareVideoEncoder::new(gpu, &rec.fallback_enc_cfg) {
-            rec.video_source = RecordingVideoSource::Dedicated(fallback);
-            rec.force_idr_next = true;
+    if let Some(rec) = recording {
+        for track in &mut rec.tracks {
+            if !matches!(track.video_source, RecordingVideoSource::SharedFromStream) {
+                continue;
+            }
+            let taken_slot = match track.canvas {
+                CanvasKind::Horizontal => streaming.enc_h.take(),
+                CanvasKind::Vertical => streaming.enc_v.take(),
+            };
+            if let Some(slot) = taken_slot {
+                track.video_source = RecordingVideoSource::Dedicated(slot.encoder);
+                track.force_idr_next = true;
+                info!(canvas = ?track.canvas, "Transferred stream encoder seamlessly to active Eco recording");
+            } else if let Ok(fallback) = HardwareVideoEncoder::new(gpu, &track.fallback_enc_cfg) {
+                track.video_source = RecordingVideoSource::Dedicated(fallback);
+                track.force_idr_next = true;
+            }
         }
     }
     drop(streaming);
+}
+
+fn create_stream_canvas_encoder(
+    gpu: &GpuContext,
+    canvas: CanvasKind,
+    fps: u32,
+    keyframe_secs: u32,
+    requested_codec: VideoCodec,
+    bitrate_kbps: u32,
+) -> anyhow::Result<(StreamEncoderSlot, CanvasStreamSpec)> {
+    let (width, height) = canvas.dimensions();
+    let enc_cfg = VideoEncoderConfig {
+        width,
+        height,
+        fps,
+        keyframe_interval_secs: keyframe_secs,
+        codec: requested_codec,
+        rate_control: RateControlMode::Cbr { bitrate_kbps },
+    };
+    let encoder = HardwareVideoEncoder::new(gpu, &enc_cfg)?;
+    let actual_codec = match &encoder {
+        HardwareVideoEncoder::Nvenc(_) => requested_codec,
+        HardwareVideoEncoder::MediaFoundation(_) => VideoCodec::H264,
+    };
+    let seq = encoder.sequence_headers_annex_b().to_vec();
+    let spec = CanvasStreamSpec {
+        codec: actual_codec,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        initial_seq_headers_annex_b: seq,
+    };
+    let slot = StreamEncoderSlot {
+        encoder,
+        codec: actual_codec,
+        force_idr_next: true,
+    };
+    Ok((slot, spec))
+}
+
+fn destination_stream_params_equal(a: &DestinationConfig, b: &DestinationConfig) -> bool {
+    a.name == b.name
+        && a.platform == b.platform
+        && a.canvas == b.canvas
+        && a.server_url == b.server_url
+        && a.stream_key == b.stream_key
+        && a.twitch_bandwidth_test == b.twitch_bandwidth_test
+}
+
+fn sync_live_destinations(
+    gpu: &GpuContext,
+    st: &mut ActiveStreaming,
+    destinations: &[DestinationConfig],
+) -> Option<String> {
+    let desired: HashMap<String, DestinationConfig> = destinations
+        .iter()
+        .filter(|d| d.enabled)
+        .map(|d| (d.id.clone(), d.clone()))
+        .collect();
+
+    let mut last_msg: Option<String> = None;
+
+    // 1. Stop destinations that were disabled or removed.
+    let to_remove: Vec<String> = st
+        .active_dests
+        .keys()
+        .filter(|id| !desired.contains_key(*id))
+        .cloned()
+        .collect();
+    for id in to_remove {
+        st.manager.remove_destination(&id);
+        if let Some(prev) = st.active_dests.remove(&id) {
+            info!(dest = %prev.name, "Hot-removed live destination");
+            last_msg = Some(format!("Desconectado: {}", prev.name));
+        }
+    }
+
+    // 2. Start or restart destinations that are newly enabled or had URL/key/canvas edited.
+    for (id, dest) in desired {
+        let unchanged = st
+            .active_dests
+            .get(&id)
+            .is_some_and(|prev| destination_stream_params_equal(prev, &dest));
+        if unchanged {
+            continue;
+        }
+
+        if let Err(err) = ParsedRtmpUrl::parse_destination(&dest) {
+            // If it was previously running and its key/URL became invalid, stop the old worker.
+            if st.active_dests.remove(&id).is_some() {
+                st.manager.remove_destination(&id);
+            }
+            warn!(dest = %dest.name, error = %err, "Invalid live destination config");
+            last_msg = Some(format!("{}: {err}", dest.name));
+            continue;
+        }
+
+        // Lazily initialize the missing canvas encoder on demand if live started single-canvas.
+        match dest.canvas {
+            CanvasKind::Horizontal if st.enc_h.is_none() => {
+                match create_stream_canvas_encoder(
+                    gpu,
+                    CanvasKind::Horizontal,
+                    st.fps,
+                    st.keyframe_secs,
+                    st.requested_codec,
+                    st.h_bitrate,
+                ) {
+                    Ok((slot, spec)) => {
+                        st.enc_h = Some(slot);
+                        st.manager.register_canvas_spec(CanvasKind::Horizontal, spec);
+                        info!("Lazily initialized 16:9 stream encoder while live");
+                    }
+                    Err(err) => {
+                        error!(error = %err, "Failed to initialize 16:9 encoder while live");
+                        last_msg = Some(format!("Error encoder 16:9: {err}"));
+                        continue;
+                    }
+                }
+            }
+            CanvasKind::Vertical if st.enc_v.is_none() => {
+                match create_stream_canvas_encoder(
+                    gpu,
+                    CanvasKind::Vertical,
+                    st.fps,
+                    st.keyframe_secs,
+                    st.requested_codec,
+                    st.v_bitrate,
+                ) {
+                    Ok((slot, spec)) => {
+                        st.enc_v = Some(slot);
+                        st.manager.register_canvas_spec(CanvasKind::Vertical, spec);
+                        info!("Lazily initialized 9:16 stream encoder while live");
+                    }
+                    Err(err) => {
+                        error!(error = %err, "Failed to initialize 9:16 encoder while live");
+                        last_msg = Some(format!("Error encoder 9:16: {err}"));
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        match st.manager.add_or_restart_destination(dest.clone()) {
+            Ok(()) => {
+                let verb = if st.active_dests.contains_key(&id) {
+                    "Reconectando"
+                } else {
+                    "Conectando"
+                };
+                info!(dest = %dest.name, canvas = ?dest.canvas, "Hot-synced live destination");
+                last_msg = Some(format!("{verb} {}...", dest.name));
+                st.active_dests.insert(id, dest);
+            }
+            Err(err) => {
+                warn!(dest = %dest.name, error = %err, "Failed to hot-add destination");
+                last_msg = Some(format!("{}: {err}", dest.name));
+            }
+        }
+    }
+
+    last_msg
 }
 
 fn start_streaming(
@@ -833,86 +1183,54 @@ fn start_streaming(
     let audio_kbps = config.stream_profile.audio_bitrate_kbps.clamp(96, 192);
 
     let (enc_h, spec_h) = if need_h {
-        let enc_cfg = VideoEncoderConfig {
-            width: HORIZONTAL_WIDTH,
-            height: HORIZONTAL_HEIGHT,
+        let (slot, spec) = create_stream_canvas_encoder(
+            gpu,
+            CanvasKind::Horizontal,
             fps,
-            keyframe_interval_secs: keyframe_secs,
-            codec: requested_codec,
-            rate_control: RateControlMode::Cbr {
-                bitrate_kbps: h_bitrate,
-            },
-        };
-        let encoder = HardwareVideoEncoder::new(gpu, &enc_cfg)?;
-        let actual_codec = match &encoder {
-            HardwareVideoEncoder::Nvenc(_) => requested_codec,
-            HardwareVideoEncoder::MediaFoundation(_) => VideoCodec::H264,
-        };
-        let seq = encoder.sequence_headers_annex_b().to_vec();
-        let spec = CanvasStreamSpec {
-            codec: actual_codec,
-            width: HORIZONTAL_WIDTH,
-            height: HORIZONTAL_HEIGHT,
-            fps,
-            bitrate_kbps: h_bitrate,
-            initial_seq_headers_annex_b: seq,
-        };
-        let slot = StreamEncoderSlot {
-            encoder,
-            codec: actual_codec,
-            force_idr_next: true,
-        };
+            keyframe_secs,
+            requested_codec,
+            h_bitrate,
+        )?;
         (Some(slot), Some(spec))
     } else {
         (None, None)
     };
 
     let (enc_v, spec_v) = if need_v {
-        let enc_cfg = VideoEncoderConfig {
-            width: VERTICAL_WIDTH,
-            height: VERTICAL_HEIGHT,
+        let (slot, spec) = create_stream_canvas_encoder(
+            gpu,
+            CanvasKind::Vertical,
             fps,
-            keyframe_interval_secs: keyframe_secs,
-            codec: requested_codec,
-            rate_control: RateControlMode::Cbr {
-                bitrate_kbps: v_bitrate,
-            },
-        };
-        let encoder = HardwareVideoEncoder::new(gpu, &enc_cfg)?;
-        let actual_codec = match &encoder {
-            HardwareVideoEncoder::Nvenc(_) => requested_codec,
-            HardwareVideoEncoder::MediaFoundation(_) => VideoCodec::H264,
-        };
-        let seq = encoder.sequence_headers_annex_b().to_vec();
-        let spec = CanvasStreamSpec {
-            codec: actual_codec,
-            width: VERTICAL_WIDTH,
-            height: VERTICAL_HEIGHT,
-            fps,
-            bitrate_kbps: v_bitrate,
-            initial_seq_headers_annex_b: seq,
-        };
-        let slot = StreamEncoderSlot {
-            encoder,
-            codec: actual_codec,
-            force_idr_next: true,
-        };
+            keyframe_secs,
+            requested_codec,
+            v_bitrate,
+        )?;
         (Some(slot), Some(spec))
     } else {
         (None, None)
     };
 
+    let vod_track_enabled = config
+        .destinations
+        .iter()
+        .any(|d| d.platform == zlive_core::PlatformKind::Twitch);
     let dest_count = enabled.len();
+    let active_dests: HashMap<String, DestinationConfig> = enabled
+        .iter()
+        .map(|d| (d.id.clone(), d.clone()))
+        .collect();
     let (manager, audio_tx) = MultistreamManager::start(StreamStartConfig {
         destinations: enabled,
         horizontal: spec_h,
         vertical: spec_v,
         audio_bitrate_kbps: audio_kbps,
         audio_specific_config: default_audio_specific_config(),
+        vod_track_enabled,
     })?;
 
     audio_engine.attach_stream_tap(AudioStreamTap {
         bitrate_bps: audio_kbps * 1000,
+        vod_track_enabled,
         tx: audio_tx,
     });
 
@@ -930,18 +1248,37 @@ fn start_streaming(
         manager,
         enc_h,
         enc_v,
+        active_dests,
         fps,
+        keyframe_secs,
+        requested_codec,
+        h_bitrate,
+        v_bitrate,
+        pts_clock: WallClockPts::new(fps),
         frame_index: 0,
         gop_frames,
     };
     Ok((st, banner))
 }
 
+fn stop_recording_clean(
+    gpu: &GpuContext,
+    audio_engine: &AudioEngine,
+    rec: ActiveRecording,
+    replay: Option<&mut ActiveReplayBuffer>,
+) -> String {
+    audio_engine.detach_recording_tap();
+    let fname = rec.saved_names();
+    drop(rec);
+    promote_replay_if_shared(gpu, replay);
+    fname
+}
+
 fn start_recording(
     gpu: &GpuContext,
     audio_engine: &AudioEngine,
     config: &StudioConfig,
-    streaming: Option<&mut ActiveStreaming>,
+    mut streaming: Option<&mut ActiveStreaming>,
 ) -> anyhow::Result<(ActiveRecording, String)> {
     let fps = config.stream_profile.fps.clamp(30, 120);
     let (requested_codec, rate_control) = match config.record_profile.mode {
@@ -959,33 +1296,50 @@ fn start_recording(
         ),
     };
 
+    let canvases = config
+        .record_profile
+        .canvas_mode
+        .canvases(config.viewport_mode);
     let keyframe_secs = 2u32; // Aligned 2.000s GOPs (120 frames @ 60fps): optimal clip quality + instant seeking + crash-safe flush
-    let enc_cfg = VideoEncoderConfig {
-        width: HORIZONTAL_WIDTH,
-        height: HORIZONTAL_HEIGHT,
-        fps,
-        keyframe_interval_secs: keyframe_secs,
-        codec: requested_codec,
-        rate_control,
-    };
-
     let track_count = if config.record_profile.multi_track_audio {
         MAX_RECORD_TRACKS
     } else {
         1
     };
-    let out_path = next_recording_path(&config.record_profile.output_dir);
+    let gop_frames = (fps as u64 * keyframe_secs as u64).max(1);
 
-    // Zero-extra-NVENC-session Eco Mode: reuse the live Horizontal stream encoder if running!
-    let (video_source, actual_codec, backend) =
-        if config.record_profile.mode == RecordMode::SharedStreamEco
-            && let Some(st) = streaming
-            && let Some(slot_h) = st.enc_h.as_mut()
-        {
-            slot_h.force_idr_next = true;
+    let mut tracks = Vec::with_capacity(canvases.len());
+    let mut audio_txs = Vec::with_capacity(canvases.len());
+    let mut labels = Vec::with_capacity(canvases.len());
+
+    for &canvas in canvases {
+        let (width, height) = canvas.dimensions();
+        let enc_cfg = VideoEncoderConfig {
+            width,
+            height,
+            fps,
+            keyframe_interval_secs: keyframe_secs,
+            codec: requested_codec,
+            rate_control,
+        };
+        let out_path = next_recording_path(
+            &config.record_profile.output_dir,
+            canvas == CanvasKind::Vertical,
+        );
+
+        let eco_slot = if config.record_profile.mode == RecordMode::SharedStreamEco {
+            streaming.as_deref_mut().and_then(|st| match canvas {
+                CanvasKind::Horizontal => st.enc_h.as_mut(),
+                CanvasKind::Vertical => st.enc_v.as_mut(),
+            })
+        } else {
+            None
+        };
+        let (video_source, actual_codec, backend) = if let Some(slot) = eco_slot {
+            slot.force_idr_next = true;
             (
                 RecordingVideoSource::SharedFromStream,
-                slot_h.codec,
+                slot.codec,
                 "Modo Eco (Compartido con directo)",
             )
         } else {
@@ -1002,13 +1356,48 @@ fn start_recording(
             )
         };
 
-    let (writer, audio_tx) = RecordingWriter::start(
-        out_path.clone(),
-        actual_codec,
-        enc_cfg.width,
-        enc_cfg.height,
-        track_count,
-    )?;
+        let (writer, audio_tx) = RecordingWriter::start(
+            out_path.clone(),
+            actual_codec,
+            enc_cfg.width,
+            enc_cfg.height,
+            track_count,
+        )?;
+        info!(file = %out_path.display(), backend, canvas = ?canvas, "Started 60 Hz recording track");
+
+        labels.push(format!("{backend} · {}", canvas.label()));
+        audio_txs.push(audio_tx);
+        tracks.push(RecordingTrack {
+            canvas,
+            video_source,
+            writer,
+            pts_clock: WallClockPts::new(fps),
+            frame_index: 0,
+            gop_frames,
+            force_idr_next: true,
+            fallback_enc_cfg: enc_cfg,
+        });
+    }
+
+    let audio_tx = if audio_txs.len() == 1 {
+        audio_txs.pop().expect("single track audio tx")
+    } else {
+        let (fanout_tx, fanout_rx) = std::sync::mpsc::sync_channel(256);
+        let _ = std::thread::Builder::new()
+            .name("zlive-audio-fanout".to_string())
+            .spawn(move || {
+                while let Ok(pkt) = fanout_rx.recv() {
+                    for (idx, tx) in audio_txs.iter().enumerate() {
+                        if idx + 1 == audio_txs.len() {
+                            let _ = tx.try_send(pkt);
+                            break;
+                        }
+                        let _ = tx.try_send(pkt.clone());
+                    }
+                }
+            });
+        fanout_tx
+    };
 
     audio_engine.attach_recording_tap(AudioRecordingTap {
         track_count,
@@ -1016,19 +1405,8 @@ fn start_recording(
         tx: audio_tx,
     });
 
-    info!(file = %out_path.display(), backend, "Started 60 Hz dedicated recording");
-
-    let gop_frames = (fps as u64 * keyframe_secs as u64).max(1);
-    let rec = ActiveRecording {
-        video_source,
-        writer,
-        fps,
-        frame_index: 0,
-        gop_frames,
-        force_idr_next: true,
-        fallback_enc_cfg: enc_cfg,
-    };
-    Ok((rec, format!("{backend} -> grabando...")))
+    let rec = ActiveRecording { tracks };
+    Ok((rec, format!("{} -> grabando...", labels.join(" + "))))
 }
 
 fn start_replay_buffer(
@@ -1041,9 +1419,14 @@ fn start_replay_buffer(
     let target_secs = config.record_profile.replay_buffer_secs.clamp(15, 120);
     let keyframe_secs = 2u32;
     let requested_codec = config.record_profile.codec;
+    let canvas = config
+        .record_profile
+        .canvas_mode
+        .resolve_replay(config.viewport_mode);
+    let (width, height) = canvas.dimensions();
     let enc_cfg = VideoEncoderConfig {
-        width: HORIZONTAL_WIDTH,
-        height: HORIZONTAL_HEIGHT,
+        width,
+        height,
         fps,
         keyframe_interval_secs: keyframe_secs,
         codec: requested_codec,
@@ -1057,10 +1440,12 @@ fn start_replay_buffer(
         1
     };
 
-    // Share NVENC packets with an active recording when available (0 extra NVENC session).
-    let (video_source, actual_codec, msg) = if let Some(rec) = recording {
-        rec.force_idr_next = true;
-        let rec_codec = rec.fallback_enc_cfg.codec;
+    // Share NVENC packets with an active recording track on the same canvas when available (0 extra NVENC session).
+    let (video_source, actual_codec, msg) = if let Some(track) =
+        recording.and_then(|r| r.tracks.iter_mut().find(|t| t.canvas == canvas))
+    {
+        track.force_idr_next = true;
+        let rec_codec = track.fallback_enc_cfg.codec;
         (
             ReplayVideoSource::SharedFromRecording,
             rec_codec,
@@ -1096,9 +1481,10 @@ fn start_replay_buffer(
 
     let gop_frames = (fps as u64 * keyframe_secs as u64).max(1);
     let rb = ActiveReplayBuffer {
+        canvas,
         video_source,
         writer,
-        fps,
+        pts_clock: WallClockPts::new(fps),
         frame_index: 0,
         gop_frames,
         force_idr_next: true,
@@ -1147,7 +1533,7 @@ pub fn composite_scene(
         };
 
         h_layers.push(DrawLayer {
-            transform: layer.horizontal,
+            transform: layer.horizontal.clone(),
             solid_color,
             texture: srv,
             texture_size: tex_size,
@@ -1155,7 +1541,7 @@ pub fn composite_scene(
         });
         if render_vertical {
             v_layers.push(DrawLayer {
-                transform: layer.vertical,
+                transform: layer.vertical.clone(),
                 solid_color,
                 texture: srv,
                 texture_size: tex_size,

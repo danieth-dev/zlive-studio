@@ -7,6 +7,8 @@ members = [
     "crates/zlive-audio",
     "crates/zlive-encode",
     "crates/zlive-stream",
+    "crates/zlive-chat",
+    "crates/zlive-mcp",
     "crates/zlive-app",
 ]
 
@@ -25,13 +27,17 @@ egui-winit = { version = "0.38", default-features = false, features = ["clipboar
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 libloading = "0.9"
 native-tls = "0.2"
+nnnoiseless = "0.5"
 raw-window-handle = "0.6"
 rfd = "0.18"
+rubato = "0.16"
 rusty_nvenc = "0.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tungstenite = { version = "0.26", features = ["native-tls"] }
+ureq = { version = "2.12", default-features = false, features = ["native-tls", "json"] }
 uuid = { version = "1.16", features = ["v4", "serde"] }
 windows = "0.61"
 winit = { version = "0.30", features = ["rwh_06"] }

@@ -1,12 +1,17 @@
 pub mod compositor;
 pub mod device;
+pub mod effects;
 pub mod egui_painter;
 pub mod hotkeys;
 pub mod nv12;
 pub mod platform;
 
 pub use compositor::{Compositor, DrawLayer};
-pub use device::{GpuAdapterInfo, GpuContext, HighResFramePacer, enumerate_adapters, query_process_ram_mb};
+pub use device::{
+    GpuAdapterInfo, GpuContext, HighResFramePacer, SharedPreviewTexture, enumerate_adapters,
+    query_process_ram_mb,
+};
+pub use effects::EffectPipeline;
 pub use egui_painter::{
     EguiD3D11Painter, OffscreenRenderTarget, SwapChainPresenter, TEXTURE_ID_HORIZONTAL,
     TEXTURE_ID_VERTICAL,

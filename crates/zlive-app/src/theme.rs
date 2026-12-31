@@ -119,6 +119,22 @@ pub fn apply_studio_theme(ctx: &egui::Context) {
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(9.0, 5.0);
     style.spacing.slider_width = 116.0;
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 3.0,
+        floating_width: 3.0,
+        floating_allocated_width: 0.0,
+        handle_min_length: 18.0,
+        bar_inner_margin: 2.0,
+        bar_outer_margin: 2.0,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.0,
+        dormant_handle_opacity: 0.28,
+        active_handle_opacity: 0.48,
+        interact_handle_opacity: 0.65,
+        ..egui::style::ScrollStyle::floating()
+    };
     style.visuals.slider_trailing_fill = true;
     style.interaction.tooltip_delay = 0.25;
 

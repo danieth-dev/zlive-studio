@@ -404,12 +404,13 @@ pub fn write_clip_mp4(
     Ok(writer.bytes_written())
 }
 
-pub fn next_clip_path(base_output_dir: &str) -> PathBuf {
+pub fn next_clip_path(base_output_dir: &str, is_vertical: bool) -> PathBuf {
     let clips_dir = PathBuf::from(base_output_dir).join("Clips");
     // SAFETY: Win32 `GetLocalTime` writes into a valid `SYSTEMTIME` struct.
     let st = unsafe { GetLocalTime() };
+    let suffix = if is_vertical { "_vertical" } else { "" };
     let filename = format!(
-        "ZLive_Clip_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.mp4",
+        "ZLive_Clip_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}{suffix}.mp4",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
     );
     clips_dir.join(filename)

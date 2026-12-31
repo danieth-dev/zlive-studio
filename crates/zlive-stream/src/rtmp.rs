@@ -46,6 +46,7 @@ pub struct PublishMetadata {
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
     pub codec: VideoCodec,
+    pub vod_track_enabled: bool,
 }
 
 enum Transport {
@@ -322,11 +323,17 @@ impl RtmpClient {
             ("videoCodecs".to_string(), Amf0Value::Number(0x0080 as f64)),
             ("videoFunction".to_string(), Amf0Value::Number(1.0)),
         ];
+        let mut fourcc_list = Vec::new();
         if meta.codec == VideoCodec::Hevc {
-            connect_props.push((
-                "fourCcList".to_string(),
-                Amf0Value::StrictArray(vec![Amf0Value::String("hvc1".to_string())]),
-            ));
+            fourcc_list.push(Amf0Value::String("hvc1".to_string()));
+        }
+        if meta.vod_track_enabled {
+            fourcc_list.push(Amf0Value::String("mp4a".to_string()));
+            // CapsExMask::Multitrack = 0x04
+            connect_props.push(("capsEx".to_string(), Amf0Value::Number(4.0)));
+        }
+        if !fourcc_list.is_empty() {
+            connect_props.push(("fourCcList".to_string(), Amf0Value::StrictArray(fourcc_list)));
         }
 
         let connect_payload = encode_values(&[

@@ -10,14 +10,15 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_SRV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
     ID3D11ShaderResourceView, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
-    IDXGIFactory2,
+    IDXGIFactory2, IDXGIKeyedMutex,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
@@ -225,6 +226,94 @@ impl GpuContext {
             srv.ok_or_else(|| anyhow!("null shared SRV"))
         }
     }
+
+    /// Opens a keyed-mutex shared preview texture and pairs it with a local VRAM texture/SRV
+    /// so the UI always samples a complete frame without mid-render tearing or black flicker.
+    pub fn open_shared_preview(&self, shared_handle: usize) -> Result<SharedPreviewTexture> {
+        // SAFETY: Opens a live DXGI shared handle and allocates a matching local VRAM texture + SRV.
+        unsafe {
+            let mut tex: Option<ID3D11Texture2D> = None;
+            self.device
+                .OpenSharedResource(HANDLE(shared_handle as *mut c_void), &mut tex)
+                .context("OpenSharedResource(preview) failed")?;
+            let shared_tex =
+                tex.ok_or_else(|| anyhow!("OpenSharedResource(preview) returned null"))?;
+            let keyed_mutex = shared_tex.cast::<IDXGIKeyedMutex>().ok();
+
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            shared_tex.GetDesc(&mut desc);
+            let local_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width.max(1),
+                Height: desc.Height.max(1),
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut local_opt: Option<ID3D11Texture2D> = None;
+            self.device
+                .CreateTexture2D(&local_desc, None, Some(&mut local_opt))
+                .context("CreateTexture2D(local preview) failed")?;
+            let local_tex = local_opt.ok_or_else(|| anyhow!("null local preview texture"))?;
+
+            let mut srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            srv_desc.Anonymous.Texture2D.MipLevels = 1;
+            let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+            self.device
+                .CreateShaderResourceView(&local_tex, Some(&srv_desc), Some(&mut srv_opt))
+                .context("CreateShaderResourceView(local preview) failed")?;
+            let local_srv = srv_opt.ok_or_else(|| anyhow!("null local preview SRV"))?;
+
+            Ok(SharedPreviewTexture {
+                shared_tex,
+                keyed_mutex,
+                local_tex,
+                local_srv,
+            })
+        }
+    }
+}
+
+pub struct SharedPreviewTexture {
+    shared_tex: ID3D11Texture2D,
+    keyed_mutex: Option<IDXGIKeyedMutex>,
+    local_tex: ID3D11Texture2D,
+    local_srv: ID3D11ShaderResourceView,
+}
+
+impl SharedPreviewTexture {
+    pub fn srv(&self) -> &ID3D11ShaderResourceView {
+        &self.local_srv
+    }
+
+    /// Copies the latest completed compositor frame into the local UI texture under keyed-mutex sync.
+    pub fn sync(&self, gpu: &GpuContext) {
+        if let Some(km) = &self.keyed_mutex {
+            // SAFETY: Acquires keyed mutex 0, copies GPU-to-GPU, and releases immediately.
+            unsafe {
+                if km.AcquireSync(0, 2).is_ok() {
+                    gpu.context().CopyResource(&self.local_tex, &self.shared_tex);
+                    let _ = km.ReleaseSync(0);
+                }
+            }
+        } else {
+            // SAFETY: Fallback GPU-to-GPU copy when no keyed mutex is present.
+            unsafe {
+                gpu.context().CopyResource(&self.local_tex, &self.shared_tex);
+            }
+        }
+    }
 }
 
 /// Returns current process physical working set in megabytes via Win32 `GetProcessMemoryInfo`.
@@ -269,10 +358,13 @@ impl HighResFramePacer {
         }
         // Relative negative time in 100-nanosecond intervals.
         let due_100ns = -((duration.as_nanos() / 100).max(1) as i64);
+        let timeout_ms = u32::try_from(duration.as_millis())
+            .unwrap_or(u32::MAX - 50)
+            .saturating_add(50);
         // SAFETY: Sets relative timer on our valid handle and blocks until signaled.
         unsafe {
             if SetWaitableTimer(self.handle, &due_100ns, 0, None, None, false).is_ok() {
-                let _ = WaitForSingleObject(self.handle, 200);
+                let _ = WaitForSingleObject(self.handle, timeout_ms);
             } else {
                 std::thread::sleep(duration);
             }

@@ -11,8 +11,9 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
+    EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -34,6 +35,12 @@ pub struct WindowInfo {
     pub pid: u32,
     pub width: u32,
     pub height: u32,
+    pub minimized: bool,
+}
+
+pub fn foreground_window_hwnd() -> u64 {
+    // SAFETY: GetForegroundWindow is a thread-safe Win32 query returning the current foreground HWND (or null).
+    unsafe { GetForegroundWindow().0 as usize as u64 }
 }
 
 impl WindowInfo {
@@ -176,6 +183,7 @@ unsafe extern "system" fn window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
             pid,
             width,
             height,
+            minimized,
         });
         BOOL(1)
     }

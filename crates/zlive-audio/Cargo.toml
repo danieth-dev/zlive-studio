@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+nnnoiseless.workspace = true
+rubato.workspace = true
 tracing.workspace = true
 windows-core = "0.61"
 zlive-core = { path = "../zlive-core" }
@@ -13,6 +15,11 @@ zlive-core = { path = "../zlive-core" }
 [dependencies.windows]
 workspace = true
 features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Core",
+    "Media_SpeechSynthesis",
+    "Storage_Streams",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Media_Audio",
@@ -21,7 +28,9 @@ features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
 ]

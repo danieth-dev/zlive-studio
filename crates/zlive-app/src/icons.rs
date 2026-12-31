@@ -3,14 +3,14 @@ use egui::{Color32, CornerRadius, Painter, Rect, Response, RichText, Sense, Stro
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
     Menu,
-    BrandZ,
     Eye,
     EyeOff,
     Lock,
     Unlock,
     ChevronUp,
     ChevronDown,
-    Edit,
+    ChevronLeft,
+    ChevronRight,
     Duplicate,
     Plus,
     Close,
@@ -36,6 +36,13 @@ pub enum IconKind {
     Check,
     LayoutHorizontal,
     LayoutVertical,
+    CanvasHorizontal,
+    CanvasVertical,
+    Camera,
+    TypeText,
+    Rectangle,
+    Grip,
+    Chat,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: IconKind, color: Color32) {
@@ -50,12 +57,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: IconKind, color: Color32)
             for y in [0.27, 0.50, 0.73] {
                 painter.line_segment([p(0.16, y), p(0.84, y)], st);
             }
-        }
-        IconKind::BrandZ => {
-            let z_st = Stroke::new((s * 0.145).clamp(1.6, 2.4), color);
-            painter.line_segment([p(0.22, 0.24), p(0.78, 0.24)], z_st);
-            painter.line_segment([p(0.76, 0.25), p(0.24, 0.75)], z_st);
-            painter.line_segment([p(0.22, 0.76), p(0.78, 0.76)], z_st);
         }
         IconKind::Eye | IconKind::EyeOff => {
             // Almond eye outline using two smooth polyline arcs
@@ -116,18 +117,17 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: IconKind, color: Color32)
                 st,
             ));
         }
-        IconKind::Edit => {
-            painter.add(egui::Shape::closed_line(
-                vec![
-                    p(0.20, 0.80),
-                    p(0.24, 0.62),
-                    p(0.66, 0.20),
-                    p(0.80, 0.34),
-                    p(0.38, 0.76),
-                ],
+        IconKind::ChevronLeft => {
+            painter.add(egui::Shape::line(
+                vec![p(0.64, 0.22), p(0.34, 0.50), p(0.64, 0.78)],
                 st,
             ));
-            painter.line_segment([p(0.56, 0.30), p(0.70, 0.44)], st);
+        }
+        IconKind::ChevronRight => {
+            painter.add(egui::Shape::line(
+                vec![p(0.36, 0.22), p(0.66, 0.50), p(0.36, 0.78)],
+                st,
+            ));
         }
         IconKind::Duplicate => {
             let front = Rect::from_min_max(p(0.36, 0.36), p(0.82, 0.82));
@@ -331,6 +331,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: IconKind, color: Color32)
                 painter.circle_filled(p(kx, y), s * 0.09, color);
             }
         }
+        IconKind::Chat => {
+            let bubble = Rect::from_min_max(p(0.14, 0.18), p(0.86, 0.70));
+            painter.rect_stroke(bubble, CornerRadius::same(4), st, egui::StrokeKind::Middle);
+            painter.line_segment([p(0.30, 0.70), p(0.24, 0.84)], st);
+            painter.line_segment([p(0.24, 0.84), p(0.44, 0.70)], st);
+            painter.line_segment([p(0.30, 0.37), p(0.70, 0.37)], st);
+            painter.line_segment([p(0.30, 0.52), p(0.58, 0.52)], st);
+        }
         IconKind::Gamepad => {
             let body = Rect::from_min_max(p(0.12, 0.30), p(0.88, 0.74));
             painter.rect_stroke(body, CornerRadius::same(5), st, egui::StrokeKind::Middle);
@@ -360,6 +368,41 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: IconKind, color: Color32)
             painter.circle_filled(p(0.26, 0.34), s * 0.08, color);
             painter.circle_filled(p(0.50, 0.62), s * 0.08, color);
             painter.circle_filled(p(0.74, 0.44), s * 0.08, color);
+        }
+        IconKind::CanvasHorizontal => {
+            let frame = Rect::from_min_max(p(0.08, 0.25), p(0.92, 0.75));
+            painter.rect_stroke(frame, CornerRadius::same(2), st, egui::StrokeKind::Middle);
+        }
+        IconKind::CanvasVertical => {
+            let frame = Rect::from_min_max(p(0.25, 0.08), p(0.75, 0.92));
+            painter.rect_stroke(frame, CornerRadius::same(2), st, egui::StrokeKind::Middle);
+        }
+        IconKind::Camera => {
+            let body = Rect::from_min_max(p(0.14, 0.30), p(0.86, 0.78));
+            painter.rect_stroke(body, CornerRadius::same(2), st, egui::StrokeKind::Middle);
+            painter.add(egui::Shape::line(
+                vec![p(0.34, 0.30), p(0.40, 0.20), p(0.60, 0.20), p(0.66, 0.30)],
+                st,
+            ));
+            painter.circle_stroke(p(0.50, 0.54), s * 0.135, st);
+        }
+        IconKind::TypeText => {
+            painter.line_segment([p(0.22, 0.22), p(0.78, 0.22)], st);
+            painter.line_segment([p(0.22, 0.22), p(0.22, 0.31)], st);
+            painter.line_segment([p(0.78, 0.22), p(0.78, 0.31)], st);
+            painter.line_segment([p(0.50, 0.22), p(0.50, 0.80)], st);
+            painter.line_segment([p(0.38, 0.80), p(0.62, 0.80)], st);
+        }
+        IconKind::Rectangle => {
+            let sq = Rect::from_min_max(p(0.18, 0.18), p(0.82, 0.82));
+            painter.rect_stroke(sq, CornerRadius::same(3), st, egui::StrokeKind::Middle);
+        }
+        IconKind::Grip => {
+            let r = (s * 0.085).max(1.1);
+            for y in [0.24, 0.50, 0.76] {
+                painter.circle_filled(p(0.34, y), r, color);
+                painter.circle_filled(p(0.66, y), r, color);
+            }
         }
     }
 }

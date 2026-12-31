@@ -4,6 +4,7 @@ use zlive_encode::nalu::{annex_b_to_mp4_sample, build_avcc_from_annex_b, build_h
 use crate::amf0::{Amf0Value, encode_values};
 
 const HEVC_FOURCC: [u8; 4] = *b"hvc1";
+const AAC_FOURCC: [u8; 4] = *b"mp4a";
 
 /// Builds the RTMP `@setDataFrame` / `onMetaData` payload sent right after `NetStream.Publish.Start`.
 pub fn build_on_metadata(
@@ -138,6 +139,37 @@ pub fn build_audio_frame(raw_aac: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Builds an Enhanced RTMP v2 Multitrack AAC Sequence Start tag (`0x95 0x00 "mp4a" track_id` + AudioSpecificConfig)
+/// for Twitch VOD Track (`track_id = 1`).
+pub fn build_audio_multitrack_sequence_header(
+    track_id: u8,
+    audio_specific_config: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(7 + audio_specific_config.len());
+    // ExHeader (0x90) | AudioPacketType::Multitrack (5)
+    out.push(0x95);
+    // AvMultitrackType::OneTrack (0 << 4) | AudioPacketType::SequenceStart (0)
+    out.push(0x00);
+    out.extend_from_slice(&AAC_FOURCC);
+    out.push(track_id);
+    out.extend_from_slice(audio_specific_config);
+    out
+}
+
+/// Builds an Enhanced RTMP v2 Multitrack AAC Coded Frame tag (`0x95 0x01 "mp4a" track_id` + raw AAC bytes)
+/// for Twitch VOD Track (`track_id = 1`).
+pub fn build_audio_multitrack_frame(track_id: u8, raw_aac: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(7 + raw_aac.len());
+    // ExHeader (0x90) | AudioPacketType::Multitrack (5)
+    out.push(0x95);
+    // AvMultitrackType::OneTrack (0 << 4) | AudioPacketType::CodedFrames (1)
+    out.push(0x01);
+    out.extend_from_slice(&AAC_FOURCC);
+    out.push(track_id);
+    out.extend_from_slice(raw_aac);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,5 +226,16 @@ mod tests {
         assert_eq!(seq, vec![0xAF, 0x00, 0x11, 0x90]);
         let frm = build_audio_frame(&[0x21, 0x10, 0x04]);
         assert_eq!(frm, vec![0xAF, 0x01, 0x21, 0x10, 0x04]);
+
+        let vod_seq = build_audio_multitrack_sequence_header(1, &[0x11, 0x90]);
+        assert_eq!(
+            vod_seq,
+            vec![0x95, 0x00, b'm', b'p', b'4', b'a', 0x01, 0x11, 0x90]
+        );
+        let vod_frm = build_audio_multitrack_frame(1, &[0x21, 0x10, 0x04]);
+        assert_eq!(
+            vod_frm,
+            vec![0x95, 0x01, b'm', b'p', b'4', b'a', 0x01, 0x21, 0x10, 0x04]
+        );
     }
 }

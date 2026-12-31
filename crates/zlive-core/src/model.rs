@@ -62,6 +62,19 @@ pub enum SourceKind {
         exe_name: String,
         #[serde(default)]
         hwnd_hint: u64,
+        #[serde(default)]
+        use_alpha: bool,
+    },
+    WindowGroup {
+        #[serde(default)]
+        exe_names: Vec<String>,
+        #[serde(default)]
+        use_alpha: bool,
+    },
+    Spout2 {
+        sender_name: String,
+        #[serde(default = "default_true")]
+        use_alpha: bool,
     },
     Image {
         path: String,
@@ -93,6 +106,8 @@ impl SourceKind {
         match self {
             Self::Display { .. } => "Pantalla",
             Self::Window { .. } => "Ventana / Juego",
+            Self::WindowGroup { .. } => "Grupo de apps",
+            Self::Spout2 { .. } => "Spout2",
             Self::Image { .. } => "Imagen",
             Self::SolidColor { .. } => "Color",
             Self::Webcam { .. } => "Cámara",
@@ -172,7 +187,126 @@ impl Default for LayerStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum LayerEffectKind {
+    GaussianBlur {
+        radius: f32,
+    },
+    ChromaKey {
+        key_color: [f32; 3],
+        similarity: f32,
+        smoothness: f32,
+        spill: f32,
+    },
+    BrightnessContrast {
+        brightness: f32,
+        contrast: f32,
+    },
+    Sharpen {
+        amount: f32,
+    },
+    HueSaturation {
+        hue_deg: f32,
+        saturation: f32,
+    },
+    Grayscale {
+        intensity: f32,
+    },
+    Tint {
+        color: [f32; 3],
+        intensity: f32,
+    },
+    Invert {
+        intensity: f32,
+    },
+    Pixelate {
+        block_size: f32,
+    },
+}
+
+impl LayerEffectKind {
+    pub const ALL_NAMES: [&'static str; 9] = [
+        "Gaussian Blur",
+        "Chroma Key",
+        "Brillo y Contraste",
+        "Nitidez (Sharpen)",
+        "Tono y Saturación",
+        "Blanco y negro",
+        "Tinte",
+        "Invertir colores",
+        "Pixelado",
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::GaussianBlur { .. } => "Gaussian Blur",
+            Self::ChromaKey { .. } => "Chroma Key",
+            Self::BrightnessContrast { .. } => "Brillo y Contraste",
+            Self::Sharpen { .. } => "Nitidez (Sharpen)",
+            Self::HueSaturation { .. } => "Tono y Saturación",
+            Self::Grayscale { .. } => "Blanco y negro",
+            Self::Tint { .. } => "Tinte",
+            Self::Invert { .. } => "Invertir colores",
+            Self::Pixelate { .. } => "Pixelado",
+        }
+    }
+
+    pub fn default_for_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::GaussianBlur { radius: 8.0 },
+            1 => Self::ChromaKey {
+                key_color: [0.0, 1.0, 0.0],
+                similarity: 0.28,
+                smoothness: 0.12,
+                spill: 0.5,
+            },
+            2 => Self::BrightnessContrast {
+                brightness: 0.0,
+                contrast: 1.0,
+            },
+            3 => Self::Sharpen { amount: 0.45 },
+            4 => Self::HueSaturation {
+                hue_deg: 0.0,
+                saturation: 1.0,
+            },
+            5 => Self::Grayscale { intensity: 1.0 },
+            6 => Self::Tint {
+                color: [0.88, 0.11, 0.22],
+                intensity: 0.5,
+            },
+            7 => Self::Invert { intensity: 1.0 },
+            _ => Self::Pixelate { block_size: 12.0 },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerEffect {
+    pub id: String,
+    pub enabled: bool,
+    pub kind: LayerEffectKind,
+}
+
+impl LayerEffect {
+    pub fn new(kind: LayerEffectKind) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            enabled: true,
+            kind,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    pub effects: Vec<LayerEffect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayerTransform {
     pub x: f32,
     pub y: f32,
@@ -180,14 +314,17 @@ pub struct LayerTransform {
     pub height: f32,
     pub crop: CropRect,
     pub style: LayerStyle,
+    #[serde(default)]
+    pub effects: Vec<LayerEffect>,
     pub visible: bool,
     pub locked: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SnapGuides {
     pub vertical_x: Option<f32>,
     pub horizontal_y: Option<f32>,
+    pub snap_points: Vec<[f32; 2]>,
 }
 
 impl LayerTransform {
@@ -200,6 +337,7 @@ impl LayerTransform {
             height: h,
             crop: CropRect::default(),
             style: LayerStyle::default(),
+            effects: Vec::new(),
             visible: true,
             locked: false,
         }
@@ -248,40 +386,180 @@ impl LayerTransform {
 
     /// Snaps `(self.x, self.y)` to canvas edges and center guides when within `threshold` canvas pixels.
     pub fn snap_to_canvas(&mut self, canvas: CanvasKind, threshold: f32) -> SnapGuides {
+        self.snap_move(canvas, &[], threshold)
+    }
+
+    /// Snaps `(self.x, self.y)` against canvas and other layer edges/centers when moving.
+    pub fn snap_move(
+        &mut self,
+        canvas: CanvasKind,
+        others: &[LayerTransform],
+        threshold: f32,
+    ) -> SnapGuides {
         let (cw, ch) = canvas.dimensions_f32();
-        let mut vertical_x = None;
-        let mut horizontal_y = None;
-
-        let cx = self.x + self.width * 0.5;
-        let cy = self.y + self.height * 0.5;
-
-        if self.x.abs() <= threshold {
-            self.x = 0.0;
-            vertical_x = Some(0.0);
-        } else if (self.x + self.width - cw).abs() <= threshold {
-            self.x = cw - self.width;
-            vertical_x = Some(cw);
-        } else if (cx - cw * 0.5).abs() <= threshold {
-            self.x = cw * 0.5 - self.width * 0.5;
-            vertical_x = Some(cw * 0.5);
+        let mut targets_x = Vec::with_capacity(3 + others.len() * 3);
+        targets_x.extend_from_slice(&[0.0, cw * 0.5, cw]);
+        let mut targets_y = Vec::with_capacity(3 + others.len() * 3);
+        targets_y.extend_from_slice(&[0.0, ch * 0.5, ch]);
+        for o in others {
+            targets_x.extend_from_slice(&[o.x, o.x + o.width * 0.5, o.x + o.width]);
+            targets_y.extend_from_slice(&[o.y, o.y + o.height * 0.5, o.y + o.height]);
         }
 
-        if self.y.abs() <= threshold {
-            self.y = 0.0;
-            horizontal_y = Some(0.0);
-        } else if (self.y + self.height - ch).abs() <= threshold {
-            self.y = ch - self.height;
-            horizontal_y = Some(ch);
-        } else if (cy - ch * 0.5).abs() <= threshold {
-            self.y = ch * 0.5 - self.height * 0.5;
-            horizontal_y = Some(ch * 0.5);
+        let mut best_dx: Option<(f32, f32, f32)> = None; // (abs_dist, new_x, guide_x)
+        for &tx in &targets_x {
+            let candidates = [
+                (self.x, tx),
+                (self.x + self.width, tx - self.width),
+                (self.x + self.width * 0.5, tx - self.width * 0.5),
+            ];
+            for (val, new_x) in candidates {
+                let d = (val - tx).abs();
+                if d <= threshold && best_dx.is_none_or(|(bd, _, _)| d < bd) {
+                    best_dx = Some((d, new_x, tx));
+                }
+            }
         }
+        let vertical_x = best_dx.map(|(_, new_x, gx)| {
+            self.x = new_x;
+            gx
+        });
 
+        let mut best_dy: Option<(f32, f32, f32)> = None;
+        for &ty in &targets_y {
+            let candidates = [
+                (self.y, ty),
+                (self.y + self.height, ty - self.height),
+                (self.y + self.height * 0.5, ty - self.height * 0.5),
+            ];
+            for (val, new_y) in candidates {
+                let d = (val - ty).abs();
+                if d <= threshold && best_dy.is_none_or(|(bd, _, _)| d < bd) {
+                    best_dy = Some((d, new_y, ty));
+                }
+            }
+        }
+        let horizontal_y = best_dy.map(|(_, new_y, gy)| {
+            self.y = new_y;
+            gy
+        });
+
+        let snap_points = build_snap_points(self, vertical_x, horizontal_y);
         SnapGuides {
             vertical_x,
             horizontal_y,
+            snap_points,
         }
     }
+
+    /// Snaps dragged edges against canvas and other layer edges/centers when resizing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn snap_resize(
+        &mut self,
+        canvas: CanvasKind,
+        others: &[LayerTransform],
+        snap_left: bool,
+        snap_right: bool,
+        snap_top: bool,
+        snap_bottom: bool,
+        threshold: f32,
+    ) -> SnapGuides {
+        const MIN_SIZE: f32 = 32.0;
+        let (cw, ch) = canvas.dimensions_f32();
+        let mut targets_x = Vec::with_capacity(3 + others.len() * 3);
+        targets_x.extend_from_slice(&[0.0, cw * 0.5, cw]);
+        let mut targets_y = Vec::with_capacity(3 + others.len() * 3);
+        targets_y.extend_from_slice(&[0.0, ch * 0.5, ch]);
+        for o in others {
+            targets_x.extend_from_slice(&[o.x, o.x + o.width * 0.5, o.x + o.width]);
+            targets_y.extend_from_slice(&[o.y, o.y + o.height * 0.5, o.y + o.height]);
+        }
+
+        let mut left = self.x;
+        let mut right = self.x + self.width;
+        let mut top = self.y;
+        let mut bottom = self.y + self.height;
+        let mut vertical_x = None;
+        let mut horizontal_y = None;
+
+        if snap_left
+            && let Some(tx) = nearest_target(left, &targets_x, threshold)
+            && right - tx >= MIN_SIZE
+        {
+            left = tx;
+            vertical_x = Some(tx);
+        }
+        if snap_right
+            && let Some(tx) = nearest_target(right, &targets_x, threshold)
+            && tx - left >= MIN_SIZE
+        {
+            right = tx;
+            vertical_x = Some(tx);
+        }
+        if snap_top
+            && let Some(ty) = nearest_target(top, &targets_y, threshold)
+            && bottom - ty >= MIN_SIZE
+        {
+            top = ty;
+            horizontal_y = Some(ty);
+        }
+        if snap_bottom
+            && let Some(ty) = nearest_target(bottom, &targets_y, threshold)
+            && ty - top >= MIN_SIZE
+        {
+            bottom = ty;
+            horizontal_y = Some(ty);
+        }
+
+        self.x = left;
+        self.width = (right - left).max(MIN_SIZE);
+        self.y = top;
+        self.height = (bottom - top).max(MIN_SIZE);
+
+        let snap_points = build_snap_points(self, vertical_x, horizontal_y);
+        SnapGuides {
+            vertical_x,
+            horizontal_y,
+            snap_points,
+        }
+    }
+}
+
+fn nearest_target(val: f32, targets: &[f32], threshold: f32) -> Option<f32> {
+    let mut best: Option<(f32, f32)> = None;
+    for &t in targets {
+        let d = (val - t).abs();
+        if d <= threshold && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, t));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+fn build_snap_points(
+    t: &LayerTransform,
+    vertical_x: Option<f32>,
+    horizontal_y: Option<f32>,
+) -> Vec<[f32; 2]> {
+    let mut pts = Vec::new();
+    let mid_x = t.x + t.width * 0.5;
+    let mid_y = t.y + t.height * 0.5;
+    if let Some(vx) = vertical_x {
+        pts.push([vx, t.y]);
+        pts.push([vx, mid_y]);
+        pts.push([vx, t.y + t.height]);
+    }
+    if let Some(hy) = horizontal_y {
+        for x in [t.x, mid_x, t.x + t.width] {
+            if !pts
+                .iter()
+                .any(|p| (p[0] - x).abs() < 0.5 && (p[1] - hy).abs() < 0.5)
+            {
+                pts.push([x, hy]);
+            }
+        }
+    }
+    pts
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -299,11 +577,16 @@ impl Layer {
         let mut vertical = LayerTransform::full_canvas(CanvasKind::Vertical);
         // Default 16:9 capture placed nicely centered on Vertical canvas so nothing looks stretched.
         match &kind {
-            SourceKind::Display { .. } | SourceKind::Window { .. } => {
+            SourceKind::Display { .. }
+            | SourceKind::Window { .. }
+            | SourceKind::WindowGroup { .. } => {
                 horizontal.fit_to_canvas(CanvasKind::Horizontal, 1920.0, 1080.0);
                 vertical.fit_to_canvas(CanvasKind::Vertical, 1920.0, 1080.0);
             }
-            SourceKind::Image { .. } | SourceKind::Webcam { .. } | SourceKind::Text { .. } => {
+            SourceKind::Image { .. }
+            | SourceKind::Webcam { .. }
+            | SourceKind::Text { .. }
+            | SourceKind::Spout2 { .. } => {
                 horizontal.width = 480.0;
                 horizontal.height = 270.0;
                 horizontal.center_on(CanvasKind::Horizontal);
@@ -388,13 +671,103 @@ pub enum AudioSourceKind {
         #[serde(default)]
         pid_hint: u32,
     },
+    GameGroup {
+        #[serde(default)]
+        exe_names: Vec<String>,
+    },
+    Tts,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TtsMode {
+    #[default]
+    CommandOnly,
+    AllMessages,
+}
+
+fn default_tts_rate() -> f32 {
+    1.0
+}
+
+fn default_tts_prefix() -> String {
+    "!tts".to_string()
+}
+
+fn default_tts_cooldown_secs() -> u32 {
+    3
+}
+
+fn default_tts_max_chars() -> usize {
+    180
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TtsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub voice_id: Option<String>,
+    #[serde(default = "default_tts_rate")]
+    pub rate: f32,
+    #[serde(default)]
+    pub mode: TtsMode,
+    #[serde(default = "default_tts_prefix")]
+    pub command_prefix: String,
+    #[serde(default = "default_true")]
+    pub read_author: bool,
+    #[serde(default = "default_tts_cooldown_secs")]
+    pub cooldown_secs: u32,
+    #[serde(default = "default_tts_max_chars")]
+    pub max_chars: usize,
+    #[serde(default = "default_true")]
+    pub ignore_links: bool,
+    #[serde(default = "default_true")]
+    pub ignore_bots: bool,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            voice_id: None,
+            rate: 1.0,
+            mode: TtsMode::CommandOnly,
+            command_prefix: "!tts".to_string(),
+            read_author: true,
+            cooldown_secs: 3,
+            max_chars: 180,
+            ignore_links: true,
+            ignore_bots: true,
+        }
+    }
+}
+
+fn default_hpf_freq_hz() -> f32 {
+    85.0
+}
+fn default_rnnoise_mix() -> f32 {
+    1.0
+}
 fn default_gate_threshold_db() -> f32 {
     -45.0
 }
+fn default_gate_hold_ms() -> f32 {
+    80.0
+}
 fn default_gate_release_ms() -> f32 {
     120.0
+}
+fn default_eq_mid_freq_hz() -> f32 {
+    1000.0
+}
+fn default_deesser_freq_hz() -> f32 {
+    6500.0
+}
+fn default_deesser_threshold_db() -> f32 {
+    -24.0
+}
+fn default_deesser_amount_db() -> f32 {
+    6.0
 }
 fn default_comp_threshold_db() -> f32 {
     -18.0
@@ -402,8 +775,20 @@ fn default_comp_threshold_db() -> f32 {
 fn default_comp_ratio() -> f32 {
     3.0
 }
+fn default_comp_attack_ms() -> f32 {
+    8.0
+}
+fn default_comp_release_ms() -> f32 {
+    90.0
+}
+fn default_comp_knee_db() -> f32 {
+    6.0
+}
 fn default_comp_makeup_db() -> f32 {
     2.0
+}
+fn default_limiter_ceiling_db() -> f32 {
+    -1.0
 }
 fn default_duck_amount_db() -> f32 {
     -10.0
@@ -415,22 +800,80 @@ fn default_duck_release_ms() -> f32 {
     300.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MicInputRouting {
+    /// 1 channel -> Dual-Mono (L+R); 2+ channels -> Stereo (L/R).
+    #[default]
+    Auto,
+    /// Takes Input 1 (Left / Ch 0) and duplicates to L+R.
+    Input1,
+    /// Takes Input 2 (Right / Ch 1, falls back to Ch 0 if mono) and duplicates to L+R.
+    Input2,
+    /// Sums available input channels to Mono and outputs Dual-Mono (L+R).
+    MonoSum,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioFilterConfig {
+    /// Pre-FX input trim in dB (`-12.0..=+24.0`) applied before Noise Gate / Compressor.
+    #[serde(default)]
+    pub input_gain_db: f32,
+    #[serde(default)]
+    pub input_routing: MicInputRouting,
+    #[serde(default)]
+    pub hpf_enabled: bool,
+    #[serde(default = "default_hpf_freq_hz")]
+    pub hpf_freq_hz: f32,
+    #[serde(default)]
+    pub rnnoise_enabled: bool,
+    #[serde(default = "default_rnnoise_mix")]
+    pub rnnoise_mix: f32,
     #[serde(default)]
     pub gate_enabled: bool,
     #[serde(default = "default_gate_threshold_db")]
     pub gate_threshold_db: f32,
+    #[serde(default = "default_gate_hold_ms")]
+    pub gate_hold_ms: f32,
     #[serde(default = "default_gate_release_ms")]
     pub gate_release_ms: f32,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default)]
+    pub eq_low_gain_db: f32,
+    #[serde(default = "default_eq_mid_freq_hz")]
+    pub eq_mid_freq_hz: f32,
+    #[serde(default)]
+    pub eq_mid_gain_db: f32,
+    #[serde(default)]
+    pub eq_high_gain_db: f32,
+    #[serde(default)]
+    pub deesser_enabled: bool,
+    #[serde(default = "default_deesser_freq_hz")]
+    pub deesser_freq_hz: f32,
+    #[serde(default = "default_deesser_threshold_db")]
+    pub deesser_threshold_db: f32,
+    #[serde(default = "default_deesser_amount_db")]
+    pub deesser_amount_db: f32,
+    #[serde(default)]
+    pub sync_offset_ms: f32,
     #[serde(default)]
     pub comp_enabled: bool,
     #[serde(default = "default_comp_threshold_db")]
     pub comp_threshold_db: f32,
     #[serde(default = "default_comp_ratio")]
     pub comp_ratio: f32,
+    #[serde(default = "default_comp_attack_ms")]
+    pub comp_attack_ms: f32,
+    #[serde(default = "default_comp_release_ms")]
+    pub comp_release_ms: f32,
+    #[serde(default = "default_comp_knee_db")]
+    pub comp_knee_db: f32,
     #[serde(default = "default_comp_makeup_db")]
     pub comp_makeup_db: f32,
+    #[serde(default)]
+    pub limiter_enabled: bool,
+    #[serde(default = "default_limiter_ceiling_db")]
+    pub limiter_ceiling_db: f32,
     #[serde(default)]
     pub duck_enabled: bool,
     #[serde(default)]
@@ -446,13 +889,35 @@ pub struct AudioFilterConfig {
 impl Default for AudioFilterConfig {
     fn default() -> Self {
         Self {
+            input_gain_db: 0.0,
+            input_routing: MicInputRouting::Auto,
+            hpf_enabled: false,
+            hpf_freq_hz: default_hpf_freq_hz(),
+            rnnoise_enabled: false,
+            rnnoise_mix: default_rnnoise_mix(),
             gate_enabled: false,
             gate_threshold_db: default_gate_threshold_db(),
+            gate_hold_ms: default_gate_hold_ms(),
             gate_release_ms: default_gate_release_ms(),
+            eq_enabled: false,
+            eq_low_gain_db: 0.0,
+            eq_mid_freq_hz: default_eq_mid_freq_hz(),
+            eq_mid_gain_db: 0.0,
+            eq_high_gain_db: 0.0,
+            deesser_enabled: false,
+            deesser_freq_hz: default_deesser_freq_hz(),
+            deesser_threshold_db: default_deesser_threshold_db(),
+            deesser_amount_db: default_deesser_amount_db(),
+            sync_offset_ms: 0.0,
             comp_enabled: false,
             comp_threshold_db: default_comp_threshold_db(),
             comp_ratio: default_comp_ratio(),
+            comp_attack_ms: default_comp_attack_ms(),
+            comp_release_ms: default_comp_release_ms(),
+            comp_knee_db: default_comp_knee_db(),
             comp_makeup_db: default_comp_makeup_db(),
+            limiter_enabled: false,
+            limiter_ceiling_db: default_limiter_ceiling_db(),
             duck_enabled: false,
             duck_trigger_channel_id: None,
             duck_amount_db: default_duck_amount_db(),
@@ -464,18 +929,83 @@ impl Default for AudioFilterConfig {
 
 impl AudioFilterConfig {
     pub fn any_enabled(&self) -> bool {
-        self.gate_enabled || self.comp_enabled || self.duck_enabled
+        self.hpf_enabled
+            || self.rnnoise_enabled
+            || self.gate_enabled
+            || self.eq_enabled
+            || self.deesser_enabled
+            || self.comp_enabled
+            || self.limiter_enabled
+            || self.duck_enabled
+            || self.input_gain_db.abs() > 0.05
+            || self.sync_offset_ms > 0.5
     }
 
     pub fn preset_voice_streaming() -> Self {
         Self {
+            hpf_enabled: true,
+            hpf_freq_hz: 85.0,
+            rnnoise_enabled: true,
+            rnnoise_mix: 0.70,
             gate_enabled: true,
             gate_threshold_db: -44.0,
+            gate_hold_ms: 80.0,
             gate_release_ms: 140.0,
             comp_enabled: true,
             comp_threshold_db: -18.0,
             comp_ratio: 3.0,
             comp_makeup_db: 2.5,
+            limiter_enabled: true,
+            limiter_ceiling_db: -1.0,
+            ..Self::default()
+        }
+    }
+
+    pub fn preset_voice_dynamic() -> Self {
+        Self {
+            input_gain_db: 12.0,
+            hpf_enabled: true,
+            hpf_freq_hz: 95.0,
+            gate_enabled: true,
+            gate_threshold_db: -48.0,
+            gate_hold_ms: 100.0,
+            gate_release_ms: 160.0,
+            eq_enabled: true,
+            eq_low_gain_db: -1.5,
+            eq_mid_freq_hz: 3000.0,
+            eq_mid_gain_db: 2.0,
+            eq_high_gain_db: 2.0,
+            comp_enabled: true,
+            comp_threshold_db: -20.0,
+            comp_ratio: 3.5,
+            comp_makeup_db: 3.0,
+            limiter_enabled: true,
+            limiter_ceiling_db: -1.0,
+            ..Self::default()
+        }
+    }
+
+    pub fn preset_voice_podcast() -> Self {
+        Self {
+            hpf_enabled: true,
+            hpf_freq_hz: 80.0,
+            rnnoise_enabled: true,
+            rnnoise_mix: 1.0,
+            gate_enabled: true,
+            gate_threshold_db: -42.0,
+            gate_hold_ms: 110.0,
+            gate_release_ms: 150.0,
+            eq_enabled: true,
+            eq_low_gain_db: 1.5,
+            eq_mid_freq_hz: 350.0,
+            eq_mid_gain_db: -1.5,
+            eq_high_gain_db: 2.0,
+            comp_enabled: true,
+            comp_threshold_db: -18.0,
+            comp_ratio: 4.0,
+            comp_makeup_db: 3.0,
+            limiter_enabled: true,
+            limiter_ceiling_db: -1.0,
             ..Self::default()
         }
     }
@@ -506,6 +1036,8 @@ pub struct AudioChannelConfig {
     pub filters: AudioFilterConfig,
     #[serde(default)]
     pub monitor_cue: bool,
+    #[serde(default)]
+    pub vod_excluded: bool,
 }
 
 impl AudioChannelConfig {
@@ -589,6 +1121,8 @@ pub struct DestinationConfig {
     pub server_url: String,
     pub stream_key: String,
     #[serde(default)]
+    pub chat_channel: String,
+    #[serde(default)]
     pub twitch_bandwidth_test: bool,
 }
 
@@ -652,6 +1186,56 @@ impl Default for StreamEncoderConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RecordCanvasMode {
+    #[default]
+    #[serde(alias = "FollowViewport")]
+    Horizontal,
+    Vertical,
+    Both,
+}
+
+impl RecordCanvasMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Horizontal => "Horizontal (16:9)",
+            Self::Vertical => "Vertical (9:16)",
+            Self::Both => "Ambos (16:9 + 9:16)",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Horizontal => "16:9",
+            Self::Vertical => "9:16",
+            Self::Both => "Ambos",
+        }
+    }
+
+    pub const fn canvases(self, viewport: ViewportMode) -> &'static [CanvasKind] {
+        match viewport {
+            ViewportMode::HorizontalOnly => &[CanvasKind::Horizontal],
+            ViewportMode::VerticalOnly => &[CanvasKind::Vertical],
+            ViewportMode::Dual => match self {
+                Self::Horizontal => &[CanvasKind::Horizontal],
+                Self::Vertical => &[CanvasKind::Vertical],
+                Self::Both => &[CanvasKind::Horizontal, CanvasKind::Vertical],
+            },
+        }
+    }
+
+    pub const fn resolve_replay(self, viewport: ViewportMode) -> CanvasKind {
+        match viewport {
+            ViewportMode::HorizontalOnly => CanvasKind::Horizontal,
+            ViewportMode::VerticalOnly => CanvasKind::Vertical,
+            ViewportMode::Dual => match self {
+                Self::Vertical => CanvasKind::Vertical,
+                Self::Horizontal | Self::Both => CanvasKind::Horizontal,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecordMode {
     IndependentCqp,
@@ -674,6 +1258,8 @@ fn default_replay_buffer_secs() -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecordEncoderConfig {
     pub mode: RecordMode,
+    #[serde(default)]
+    pub canvas_mode: RecordCanvasMode,
     pub codec: VideoCodec,
     /// Constant Quantization Parameter (`14..=28`, recommended `18..=20` for visually lossless gameplay).
     pub cqp: u8,
@@ -695,6 +1281,7 @@ impl Default for RecordEncoderConfig {
             .unwrap_or_else(|| "Videos\\ZLive".to_string());
         Self {
             mode: RecordMode::IndependentCqp,
+            canvas_mode: RecordCanvasMode::Horizontal,
             codec: VideoCodec::Hevc,
             cqp: 19,
             output_dir,
@@ -896,6 +1483,17 @@ impl HotkeysConfig {
     }
 }
 
+pub const DEFAULT_MCP_PORT: u16 = 4848;
+pub const DEFAULT_OBS_WS_PORT: u16 = 4455;
+
+fn default_mcp_port() -> u16 {
+    DEFAULT_MCP_PORT
+}
+
+fn default_obs_ws_port() -> u16 {
+    DEFAULT_OBS_WS_PORT
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StudioConfig {
     pub version: u32,
@@ -917,7 +1515,31 @@ pub struct StudioConfig {
     #[serde(default)]
     pub dock_locked: bool,
     #[serde(default)]
+    pub audio_mixer_vertical: bool,
+    #[serde(default)]
+    pub inspector_pinned: bool,
+    #[serde(default)]
+    pub chat_sidebar_open: bool,
+    #[serde(default)]
+    pub effect_presets: Vec<EffectPreset>,
+    #[serde(default)]
+    pub effect_preset_folders: Vec<String>,
+    #[serde(default)]
     pub dock_layout: Option<serde_json::Value>,
+    #[serde(default)]
+    pub horizontal_dock_layout: Option<serde_json::Value>,
+    #[serde(default)]
+    pub vertical_dock_layout: Option<serde_json::Value>,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+    #[serde(default = "default_true")]
+    pub obs_ws_enabled: bool,
+    #[serde(default = "default_obs_ws_port")]
+    pub obs_ws_port: u16,
+    #[serde(default)]
+    pub tts: TtsConfig,
 }
 
 impl StudioConfig {
@@ -967,6 +1589,7 @@ impl StudioConfig {
                 record_tracks: 0b0101,
                 filters: AudioFilterConfig::default(),
                 monitor_cue: false,
+                vod_excluded: false,
             },
             AudioChannelConfig {
                 id: Uuid::new_v4().to_string(),
@@ -979,6 +1602,7 @@ impl StudioConfig {
                 record_tracks: 0b0011,
                 filters: AudioFilterConfig::default(),
                 monitor_cue: false,
+                vod_excluded: false,
             },
         ];
 
@@ -991,6 +1615,7 @@ impl StudioConfig {
                 enabled: false,
                 server_url: PlatformKind::Twitch.default_rtmp_url().to_string(),
                 stream_key: String::new(),
+                chat_channel: String::new(),
                 twitch_bandwidth_test: false,
             },
             DestinationConfig {
@@ -1001,6 +1626,7 @@ impl StudioConfig {
                 enabled: false,
                 server_url: PlatformKind::YouTube.default_rtmp_url().to_string(),
                 stream_key: String::new(),
+                chat_channel: String::new(),
                 twitch_bandwidth_test: false,
             },
             DestinationConfig {
@@ -1011,6 +1637,7 @@ impl StudioConfig {
                 enabled: false,
                 server_url: PlatformKind::TikTok.default_rtmp_url().to_string(),
                 stream_key: String::new(),
+                chat_channel: String::new(),
                 twitch_bandwidth_test: false,
             },
         ];
@@ -1031,7 +1658,19 @@ impl StudioConfig {
             hotkeys: HotkeysConfig::default(),
             window_state: None,
             dock_locked: false,
+            audio_mixer_vertical: false,
+            inspector_pinned: false,
+            chat_sidebar_open: false,
+            effect_presets: Vec::new(),
+            effect_preset_folders: Vec::new(),
             dock_layout: None,
+            horizontal_dock_layout: None,
+            vertical_dock_layout: None,
+            mcp_enabled: false,
+            mcp_port: DEFAULT_MCP_PORT,
+            obs_ws_enabled: true,
+            obs_ws_port: DEFAULT_OBS_WS_PORT,
+            tts: TtsConfig::default(),
         }
     }
 
@@ -1081,6 +1720,7 @@ mod tests {
             height: 400.0,
             crop: CropRect::default(),
             style: LayerStyle::default(),
+            effects: Vec::new(),
             visible: true,
             locked: false,
         };
@@ -1151,6 +1791,30 @@ mod tests {
                 PlatformKind::YouTube,
                 PlatformKind::TikTok,
             ]
+        );
+    }
+
+    #[test]
+    fn record_canvas_mode_resolves_viewport_modes() {
+        assert_eq!(
+            RecordCanvasMode::Both.canvases(ViewportMode::HorizontalOnly),
+            &[CanvasKind::Horizontal]
+        );
+        assert_eq!(
+            RecordCanvasMode::Horizontal.canvases(ViewportMode::VerticalOnly),
+            &[CanvasKind::Vertical]
+        );
+        assert_eq!(
+            RecordCanvasMode::Both.canvases(ViewportMode::Dual),
+            &[CanvasKind::Horizontal, CanvasKind::Vertical]
+        );
+        assert_eq!(
+            RecordCanvasMode::Both.resolve_replay(ViewportMode::Dual),
+            CanvasKind::Horizontal
+        );
+        assert_eq!(
+            RecordCanvasMode::Vertical.resolve_replay(ViewportMode::Dual),
+            CanvasKind::Vertical
         );
     }
 }

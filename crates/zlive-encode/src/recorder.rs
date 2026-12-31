@@ -178,10 +178,11 @@ impl Drop for RecordingWriter {
 }
 
 /// Generates a clean local-time gameplay recording path inside `output_dir`, e.g.
-/// `Videos\ZLive\ZLive_2026-12-12_02-30-15.mp4`.
-pub fn next_recording_path(output_dir: &str) -> PathBuf {
+/// `Videos\ZLive\ZLive_2026-12-12_02-30-15.mp4` (or `_vertical.mp4` for 9:16).
+pub fn next_recording_path(output_dir: &str, is_vertical: bool) -> PathBuf {
     let ts = local_timestamp_slug();
-    Path::new(output_dir).join(format!("ZLive_{ts}.mp4"))
+    let suffix = if is_vertical { "_vertical" } else { "" };
+    Path::new(output_dir).join(format!("ZLive_{ts}{suffix}.mp4"))
 }
 
 fn local_timestamp_slug() -> String {

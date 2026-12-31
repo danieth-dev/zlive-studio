@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -10,7 +10,8 @@ use zlive_core::{CanvasKind, DestinationConfig, VideoCodec};
 use zlive_encode::EncodedVideoPacket;
 
 use crate::flv::{
-    build_audio_frame, build_audio_sequence_header, build_video_frame_from_annex_b,
+    build_audio_frame, build_audio_multitrack_frame, build_audio_multitrack_sequence_header,
+    build_audio_sequence_header, build_video_frame_from_annex_b,
     build_video_sequence_header_from_annex_b,
 };
 use crate::rtmp::{PublishMetadata, RtmpClient};
@@ -83,6 +84,7 @@ pub struct StreamStartConfig {
     pub vertical: Option<CanvasStreamSpec>,
     pub audio_bitrate_kbps: u32,
     pub audio_specific_config: Vec<u8>,
+    pub vod_track_enabled: bool,
 }
 
 #[derive(Clone)]
@@ -356,20 +358,44 @@ struct DestinationWorker {
     id: String,
     name: String,
     canvas: CanvasKind,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
     queue: Arc<PacketQueue>,
     shared: Arc<SharedDestState>,
     join: Option<JoinHandle<()>>,
 }
 
+impl DestinationWorker {
+    fn signal_wake(&self) {
+        let (lock, cv) = &*self.wake;
+        if let Ok(mut epoch) = lock.lock() {
+            *epoch = epoch.wrapping_add(1);
+            cv.notify_all();
+        }
+    }
+
+    fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.signal_wake();
+    }
+}
+
 /// Resilient multistream orchestrator fanning out zero-copy `Arc` FLV packets from Horizontal
 /// (`16:9`) and Vertical (`9:16`) encoders + 48 kHz AAC audio to independent RTMP/RTMPS workers.
+type AudioQueueList = Arc<RwLock<Vec<(String, Arc<PacketQueue>, bool)>>>;
+
 pub struct MultistreamManager {
     started_at: Instant,
     stop: Arc<AtomicBool>,
-    stop_signal: Arc<(Mutex<bool>, Condvar)>,
     workers: Vec<DestinationWorker>,
+    audio_queues: AudioQueueList,
     audio_join: Option<JoinHandle<()>>,
     audio_tx_keep: Option<mpsc::SyncSender<EncodedAudioPacket>>,
+    audio_seq_header: Arc<Vec<u8>>,
+    vod_audio_seq_header: Arc<Vec<u8>>,
+    audio_bitrate_kbps: u32,
+    vod_track_enabled: bool,
+    canvas_specs: HashMap<CanvasKind, CanvasStreamSpec>,
     video_seq_headers: HashMap<CanvasKind, Arc<Vec<u8>>>,
     canvas_codecs: HashMap<CanvasKind, VideoCodec>,
     keyframe_req_h: Arc<AtomicBool>,
@@ -387,13 +413,14 @@ impl MultistreamManager {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let keyframe_req_h = Arc::new(AtomicBool::new(true));
         let keyframe_req_v = Arc::new(AtomicBool::new(true));
 
+        let mut canvas_specs = HashMap::new();
         let mut video_seq_headers = HashMap::new();
         let mut canvas_codecs = HashMap::new();
         if let Some(h) = &cfg.horizontal {
+            canvas_specs.insert(CanvasKind::Horizontal, h.clone());
             canvas_codecs.insert(CanvasKind::Horizontal, h.codec);
             if let Some(seq) =
                 build_video_sequence_header_from_annex_b(h.codec, &h.initial_seq_headers_annex_b)
@@ -402,6 +429,7 @@ impl MultistreamManager {
             }
         }
         if let Some(v) = &cfg.vertical {
+            canvas_specs.insert(CanvasKind::Vertical, v.clone());
             canvas_codecs.insert(CanvasKind::Vertical, v.codec);
             if let Some(seq) =
                 build_video_sequence_header_from_annex_b(v.codec, &v.initial_seq_headers_annex_b)
@@ -411,79 +439,18 @@ impl MultistreamManager {
         }
 
         let audio_seq_header = Arc::new(build_audio_sequence_header(&cfg.audio_specific_config));
-        let mut workers = Vec::with_capacity(cfg.destinations.len());
-        let mut audio_queues = Vec::with_capacity(cfg.destinations.len());
-
-        for dest in cfg.destinations {
-            let canvas_spec = match dest.canvas {
-                CanvasKind::Horizontal => cfg.horizontal.clone(),
-                CanvasKind::Vertical => cfg.vertical.clone(),
-            };
-            let Some(spec) = canvas_spec else {
-                continue;
-            };
-
-            let queue = Arc::new(PacketQueue::new());
-            audio_queues.push(Arc::clone(&queue));
-            let shared = Arc::new(SharedDestState::new(DestinationConnectionState::Connecting));
-            let kf_req = match dest.canvas {
-                CanvasKind::Horizontal => Arc::clone(&keyframe_req_h),
-                CanvasKind::Vertical => Arc::clone(&keyframe_req_v),
-            };
-
-            let meta = PublishMetadata {
-                width: spec.width,
-                height: spec.height,
-                fps: spec.fps,
-                video_bitrate_kbps: spec.bitrate_kbps,
-                audio_bitrate_kbps: cfg.audio_bitrate_kbps,
-                codec: spec.codec,
-            };
-
-            let w_queue = Arc::clone(&queue);
-            let w_shared = Arc::clone(&shared);
-            let w_stop = Arc::clone(&stop);
-            let w_stop_sig = Arc::clone(&stop_signal);
-            let w_audio_seq = Arc::clone(&audio_seq_header);
-            let w_dest = dest.clone();
-
-            let thread_name = format!(
-                "zlive-rtmp-{}",
-                dest.name
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .take(12)
-                    .collect::<String>()
-            );
-            let join = thread::Builder::new()
-                .name(thread_name)
-                .spawn(move || {
-                    destination_worker_loop(
-                        w_dest,
-                        meta,
-                        w_audio_seq,
-                        w_queue,
-                        w_shared,
-                        kf_req,
-                        w_stop,
-                        w_stop_sig,
-                    );
-                })?;
-
-            workers.push(DestinationWorker {
-                id: dest.id,
-                name: dest.name,
-                canvas: dest.canvas,
-                queue,
-                shared,
-                join: Some(join),
-            });
-        }
+        let vod_audio_seq_header = Arc::new(build_audio_multitrack_sequence_header(
+            1,
+            &cfg.audio_specific_config,
+        ));
+        let audio_queues: AudioQueueList =
+            Arc::new(RwLock::new(Vec::with_capacity(cfg.destinations.len())));
 
         // Dedicated audio fan-out thread: packetizes each 21.33 ms AAC frame ONCE into an Arc
         // and broadcasts to all horizontal & vertical destinations without blocking the audio mixer.
         let (audio_tx, audio_rx) = mpsc::sync_channel::<EncodedAudioPacket>(512);
         let a_stop = Arc::clone(&stop);
+        let a_queues = Arc::clone(&audio_queues);
         let audio_join = thread::Builder::new()
             .name("zlive-stream-audio".to_string())
             .spawn(move || {
@@ -491,9 +458,22 @@ impl MultistreamManager {
                     match audio_rx.recv_timeout(Duration::from_millis(25)) {
                         Ok(pkt) => {
                             let ts_ms = (pkt.pts_100ns.max(0) / 10_000) as u32;
-                            let flv = Arc::new(build_audio_frame(&pkt.data));
-                            for q in &audio_queues {
-                                q.push_audio(ts_ms, Arc::clone(&flv));
+                            if pkt.track_index == 0 {
+                                let flv = Arc::new(build_audio_frame(&pkt.data));
+                                if let Ok(qs) = a_queues.read() {
+                                    for (_, q, _) in qs.iter() {
+                                        q.push_audio(ts_ms, Arc::clone(&flv));
+                                    }
+                                }
+                            } else if pkt.track_index == 1 {
+                                let flv = Arc::new(build_audio_multitrack_frame(1, &pkt.data));
+                                if let Ok(qs) = a_queues.read() {
+                                    for (_, q, vod_enabled) in qs.iter() {
+                                        if *vod_enabled {
+                                            q.push_audio(ts_ms, Arc::clone(&flv));
+                                        }
+                                    }
+                                }
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -502,19 +482,150 @@ impl MultistreamManager {
                 }
             })?;
 
-        let mgr = Self {
+        let mut mgr = Self {
             started_at: Instant::now(),
             stop,
-            stop_signal,
-            workers,
+            workers: Vec::with_capacity(cfg.destinations.len()),
+            audio_queues,
             audio_join: Some(audio_join),
             audio_tx_keep: Some(audio_tx.clone()),
+            audio_seq_header,
+            vod_audio_seq_header,
+            audio_bitrate_kbps: cfg.audio_bitrate_kbps,
+            vod_track_enabled: cfg.vod_track_enabled,
+            canvas_specs,
             video_seq_headers,
             canvas_codecs,
             keyframe_req_h,
             keyframe_req_v,
         };
+
+        for dest in cfg.destinations {
+            mgr.add_or_restart_destination(dest)?;
+        }
+
         Ok((mgr, audio_tx))
+    }
+
+    /// Registers an on-demand canvas encoder spec (e.g. Vertical `9:16` started mid-stream).
+    pub fn register_canvas_spec(&mut self, canvas: CanvasKind, spec: CanvasStreamSpec) {
+        self.canvas_codecs.insert(canvas, spec.codec);
+        if let Some(seq) =
+            build_video_sequence_header_from_annex_b(spec.codec, &spec.initial_seq_headers_annex_b)
+        {
+            self.video_seq_headers.insert(canvas, Arc::new(seq));
+        }
+        self.canvas_specs.insert(canvas, spec);
+    }
+
+    /// Hot-adds a new destination or restarts an existing one with updated URL/key/canvas
+    /// without interrupting any other active destination.
+    pub fn add_or_restart_destination(&mut self, dest: DestinationConfig) -> anyhow::Result<()> {
+        self.remove_destination(&dest.id);
+
+        let Some(spec) = self.canvas_specs.get(&dest.canvas).cloned() else {
+            return Err(anyhow::anyhow!(
+                "No hay encoder activo para el lienzo {:?}",
+                dest.canvas
+            ));
+        };
+
+        let dest_vod =
+            self.vod_track_enabled && dest.platform == zlive_core::PlatformKind::Twitch;
+        let queue = Arc::new(PacketQueue::new());
+        if let Ok(mut qs) = self.audio_queues.write() {
+            qs.push((dest.id.clone(), Arc::clone(&queue), dest_vod));
+        }
+
+        let shared = Arc::new(SharedDestState::new(DestinationConnectionState::Connecting));
+        let kf_req = match dest.canvas {
+            CanvasKind::Horizontal => Arc::clone(&self.keyframe_req_h),
+            CanvasKind::Vertical => Arc::clone(&self.keyframe_req_v),
+        };
+        kf_req.store(true, Ordering::Release);
+
+        let meta = PublishMetadata {
+            width: spec.width,
+            height: spec.height,
+            fps: spec.fps,
+            video_bitrate_kbps: spec.bitrate_kbps,
+            audio_bitrate_kbps: self.audio_bitrate_kbps,
+            codec: spec.codec,
+            vod_track_enabled: dest_vod,
+        };
+
+        let w_stop = Arc::new(AtomicBool::new(false));
+        let w_wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let w_queue = Arc::clone(&queue);
+        let w_shared = Arc::clone(&shared);
+        let w_stop_bg = Arc::clone(&w_stop);
+        let w_wake_bg = Arc::clone(&w_wake);
+        let w_audio_seq = Arc::clone(&self.audio_seq_header);
+        let w_vod_audio_seq = if dest_vod {
+            Some(Arc::clone(&self.vod_audio_seq_header))
+        } else {
+            None
+        };
+        let w_dest = dest.clone();
+
+        let thread_name = format!(
+            "zlive-rtmp-{}",
+            dest.name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(12)
+                .collect::<String>()
+        );
+        let join = thread::Builder::new().name(thread_name).spawn(move || {
+            destination_worker_loop(
+                w_dest,
+                meta,
+                w_audio_seq,
+                w_vod_audio_seq,
+                w_queue,
+                w_shared,
+                kf_req,
+                w_stop_bg,
+                w_wake_bg,
+            );
+        })?;
+
+        self.workers.push(DestinationWorker {
+            id: dest.id,
+            name: dest.name,
+            canvas: dest.canvas,
+            stop: w_stop,
+            wake: w_wake,
+            queue,
+            shared,
+            join: Some(join),
+        });
+        Ok(())
+    }
+
+    /// Stops and removes a single destination mid-stream without blocking the UI thread.
+    pub fn remove_destination(&mut self, id: &str) {
+        if let Ok(mut qs) = self.audio_queues.write() {
+            qs.retain(|(qid, _, _)| qid != id);
+        }
+        if let Some(pos) = self.workers.iter().position(|w| w.id == id) {
+            let mut w = self.workers.remove(pos);
+            w.signal_stop();
+            if let Some(join) = w.join.take() {
+                let _ = thread::Builder::new()
+                    .name("zlive-rtmp-reap".to_string())
+                    .spawn(move || {
+                        let _ = join.join();
+                    });
+            }
+        }
+    }
+
+    /// Immediately wakes a reconnecting destination so it retries right away without waiting for backoff.
+    pub fn reconnect_now(&self, id: &str) {
+        if let Some(w) = self.workers.iter().find(|w| w.id == id) {
+            w.signal_wake();
+        }
     }
 
     /// Packetizes one encoded video frame ONCE for `canvas` and fans out zero-copy `Arc` payloads
@@ -602,12 +713,8 @@ impl MultistreamManager {
 impl Drop for MultistreamManager {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        {
-            let (lock, cv) = &*self.stop_signal;
-            if let Ok(mut stopped) = lock.lock() {
-                *stopped = true;
-                cv.notify_all();
-            }
+        for w in &self.workers {
+            w.signal_stop();
         }
         self.audio_tx_keep.take();
         for w in &self.workers {
@@ -629,11 +736,12 @@ fn destination_worker_loop(
     dest: DestinationConfig,
     meta: PublishMetadata,
     audio_seq_header: Arc<Vec<u8>>,
+    vod_audio_seq_header: Option<Arc<Vec<u8>>>,
     queue: Arc<PacketQueue>,
     shared: Arc<SharedDestState>,
     keyframe_req: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    wake_signal: Arc<(Mutex<u64>, Condvar)>,
 ) {
     let parsed = match ParsedRtmpUrl::parse_destination(&dest) {
         Ok(p) => p,
@@ -676,6 +784,7 @@ fn destination_worker_loop(
                 let session_res = run_live_session(
                     &mut client,
                     &audio_seq_header,
+                    vod_audio_seq_header.as_deref().map(|v| v.as_slice()),
                     &queue,
                     &shared,
                     &stop,
@@ -707,12 +816,19 @@ fn destination_worker_loop(
         shared.set_retry_at(Some(Instant::now() + wait));
         shared.set_state(DestinationConnectionState::Reconnecting);
 
-        // Exponential backoff capped at 30 seconds; wakes immediately if stream is stopped.
-        let (lock, cv) = &*stop_signal;
-        if let Ok(stopped) = lock.lock()
-            && !*stopped
-        {
-            let _ = cv.wait_timeout(stopped, wait);
+        // Exponential backoff capped at 30 seconds; wakes immediately on stop or manual reconnect.
+        let (lock, cv) = &*wake_signal;
+        if let Ok(epoch) = lock.lock() {
+            let start_epoch = *epoch;
+            let (guard, _) = cv
+                .wait_timeout_while(epoch, wait, |g| {
+                    !stop.load(Ordering::Relaxed) && *g == start_epoch
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            if *guard != start_epoch && !stop.load(Ordering::Relaxed) {
+                backoff_secs = 1;
+                continue;
+            }
         }
         backoff_secs = (backoff_secs * 2).min(30);
     }
@@ -723,6 +839,7 @@ fn destination_worker_loop(
 fn run_live_session(
     client: &mut RtmpClient,
     audio_seq_header: &[u8],
+    vod_audio_seq_header: Option<&[u8]>,
     queue: &PacketQueue,
     shared: &SharedDestState,
     stop: &AtomicBool,
@@ -777,6 +894,9 @@ fn run_live_session(
                     sent_video_seq = true;
                     if !sent_audio_seq {
                         sent_bytes += client.send_audio(0, audio_seq_header)?;
+                        if let Some(vod_seq) = vod_audio_seq_header {
+                            sent_bytes += client.send_audio(0, vod_seq)?;
+                        }
                         sent_audio_seq = true;
                     }
                 }
@@ -793,6 +913,9 @@ fn run_live_session(
                 };
                 if !sent_audio_seq {
                     sent_bytes += client.send_audio(0, audio_seq_header)?;
+                    if let Some(vod_seq) = vod_audio_seq_header {
+                        sent_bytes += client.send_audio(0, vod_seq)?;
+                    }
                     sent_audio_seq = true;
                 }
                 let rel_ts = timestamp_ms.saturating_sub(base);
@@ -864,6 +987,7 @@ mod tests {
             server_url: url.clone(),
             stream_key: "key_horizontal".to_string(),
             twitch_bandwidth_test: false,
+            chat_channel: String::new(),
         };
         let dest_v = DestinationConfig {
             id: "v1".to_string(),
@@ -874,6 +998,7 @@ mod tests {
             server_url: url,
             stream_key: "key_vertical".to_string(),
             twitch_bandwidth_test: false,
+            chat_channel: String::new(),
         };
 
         let cfg = StreamStartConfig {
@@ -896,6 +1021,7 @@ mod tests {
             }),
             audio_bitrate_kbps: 160,
             audio_specific_config: vec![0x11, 0x90],
+            vod_track_enabled: false,
         };
 
         let (mut mgr, audio_tx) = MultistreamManager::start(cfg).expect("start multistream");
@@ -1033,6 +1159,7 @@ mod tests {
             server_url: server.rtmp_url("live"),
             stream_key: "probe_key".to_string(),
             twitch_bandwidth_test: false,
+            chat_channel: String::new(),
         };
         let parsed = ParsedRtmpUrl::parse_destination(&dest).unwrap();
         let meta = PublishMetadata {
@@ -1042,9 +1169,160 @@ mod tests {
             video_bitrate_kbps: 6000,
             audio_bitrate_kbps: 160,
             codec: VideoCodec::H264,
+            vod_track_enabled: false,
         };
         let elapsed = RtmpClient::test_connection(&parsed, &meta).expect("test_connection succeeds");
         assert!(elapsed < Duration::from_secs(3));
         assert_eq!(server.snapshot().published_keys.len(), 1);
+    }
+
+    #[test]
+    fn hot_swap_adds_restarts_and_removes_without_interrupting_live_destinations() {
+        let server = MockRtmpServer::start().expect("start mock RTMP server");
+        let dest_h = DestinationConfig {
+            id: "twitch_h".to_string(),
+            name: "Twitch".to_string(),
+            platform: PlatformKind::Twitch,
+            canvas: CanvasKind::Horizontal,
+            enabled: true,
+            server_url: server.rtmp_url("app"),
+            stream_key: "key_h_1".to_string(),
+            twitch_bandwidth_test: false,
+            chat_channel: String::new(),
+        };
+        let (mut mgr, _audio_tx) = MultistreamManager::start(StreamStartConfig {
+            destinations: vec![dest_h],
+            horizontal: Some(CanvasStreamSpec {
+                codec: VideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_kbps: 6000,
+                initial_seq_headers_annex_b: sample_h264_idr(),
+            }),
+            vertical: None,
+            audio_bitrate_kbps: 160,
+            audio_specific_config: vec![0x11, 0x90],
+            vod_track_enabled: false,
+        })
+        .expect("start single-canvas manager");
+
+        // Wait for d1 (Horizontal) to go Live
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            mgr.push_video(
+                CanvasKind::Horizontal,
+                &EncodedVideoPacket {
+                    codec: VideoCodec::H264,
+                    pts_100ns: 0,
+                    dts_100ns: 0,
+                    duration_100ns: 166_667,
+                    is_keyframe: true,
+                    annex_b: sample_h264_idr(),
+                },
+            );
+            if mgr.stats().live_count == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(mgr.stats().live_count, 1, "initial destination must be live");
+        assert_eq!(server.snapshot().total_connections, 1);
+
+        // Lazily register Vertical canvas spec and hot-add a Vertical destination
+        mgr.register_canvas_spec(
+            CanvasKind::Vertical,
+            CanvasStreamSpec {
+                codec: VideoCodec::H264,
+                width: 1080,
+                height: 1920,
+                fps: 60,
+                bitrate_kbps: 4500,
+                initial_seq_headers_annex_b: sample_h264_idr(),
+            },
+        );
+        let dest_v = DestinationConfig {
+            id: "restream_v".to_string(),
+            name: "Restream".to_string(),
+            platform: PlatformKind::Custom,
+            canvas: CanvasKind::Vertical,
+            enabled: true,
+            server_url: server.rtmp_url("live"),
+            stream_key: "key_v_1".to_string(),
+            twitch_bandwidth_test: false,
+            chat_channel: String::new(),
+        };
+        mgr.add_or_restart_destination(dest_v.clone())
+            .expect("hot-add vertical destination");
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            mgr.push_video(
+                CanvasKind::Vertical,
+                &EncodedVideoPacket {
+                    codec: VideoCodec::H264,
+                    pts_100ns: 166_667,
+                    dts_100ns: 166_667,
+                    duration_100ns: 166_667,
+                    is_keyframe: true,
+                    annex_b: sample_h264_idr(),
+                },
+            );
+            if mgr.stats().live_count == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let st = mgr.stats();
+        assert_eq!(st.live_count, 2, "both destinations must be live after hot-add");
+        assert_eq!(
+            st.destination("twitch_h").unwrap().reconnect_attempts,
+            0,
+            "existing horizontal destination must not reconnect"
+        );
+        assert_eq!(server.snapshot().total_connections, 2);
+
+        // Hot-restart dest_v with a new stream key (simulating editing key while live)
+        let mut dest_v2 = dest_v;
+        dest_v2.stream_key = "key_v_2".to_string();
+        mgr.add_or_restart_destination(dest_v2)
+            .expect("hot-restart vertical destination");
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if server
+                .snapshot()
+                .published_keys
+                .iter()
+                .any(|k| k == "key_v_2")
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            server
+                .snapshot()
+                .published_keys
+                .iter()
+                .any(|k| k == "key_v_2"),
+            "updated key must publish on hot-restart"
+        );
+        assert_eq!(
+            mgr.stats().destination("twitch_h").unwrap().state,
+            DestinationConnectionState::Live,
+            "twitch_h must remain live during dest_v restart"
+        );
+
+        // Hot-remove dest_v and verify twitch_h stays live
+        mgr.remove_destination("restream_v");
+        let st_after = mgr.stats();
+        assert_eq!(st_after.total_count, 1);
+        assert_eq!(st_after.live_count, 1);
+        assert_eq!(
+            st_after.destination("twitch_h").unwrap().state,
+            DestinationConnectionState::Live
+        );
+        drop(mgr);
     }
 }

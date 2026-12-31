@@ -230,6 +230,7 @@ mod tests {
             enabled: true,
             server_url: PlatformKind::Twitch.default_rtmp_url().to_string(),
             stream_key: "live_abc".to_string(),
+            chat_channel: String::new(),
             twitch_bandwidth_test: true,
         };
         let p1 = ParsedRtmpUrl::parse_destination(&base).unwrap();

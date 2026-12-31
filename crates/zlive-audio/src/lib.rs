@@ -4,6 +4,7 @@ pub mod devices;
 pub mod dsp;
 pub mod mixer;
 pub mod monitor;
+pub mod tts;
 
 pub use aac::{
     AAC_FRAME_SAMPLES, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AacEncoder, EncodedAudioPacket,
@@ -13,3 +14,4 @@ pub use devices::{AudioAppInfo, AudioDeviceInfo, enumerate_audio_apps, enumerate
 pub use mixer::{
     AudioEngine, AudioRecordingTap, AudioStreamTap, ChannelMeter, MAX_RECORD_TRACKS,
 };
+pub use tts::{TtsRequest, TtsVoiceInfo, enumerate_windows_voices};

@@ -1,8 +1,12 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use rubato::{
+    Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
 use tracing::warn;
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
@@ -101,29 +105,50 @@ fn run_monitor_loop(rx: mpsc::Receiver<Vec<f32>>, stop: Arc<AtomicBool>) -> Resu
                 .map_err(|e| format!("IAudioClient::Start: {e}"))?;
 
             let mut pending: Vec<f32> = Vec::with_capacity(4096);
+            let mut mon_resampler = if out_rate != AUDIO_SAMPLE_RATE {
+                let chunk_size = 512usize;
+                let ratio = f64::from(out_rate) / f64::from(AUDIO_SAMPLE_RATE);
+                let params = SincInterpolationParameters {
+                    sinc_len: 64,
+                    f_cutoff: 0.95,
+                    interpolation: SincInterpolationType::Linear,
+                    oversampling_factor: 64,
+                    window: WindowFunction::BlackmanHarris2,
+                };
+                SincFixedIn::<f32>::new(ratio, 2.0, params, chunk_size, 2)
+                    .ok()
+                    .map(|rs| (rs, chunk_size, VecDeque::with_capacity(1024), VecDeque::with_capacity(1024)))
+            } else {
+                None
+            };
+
             while !stop.load(Ordering::Relaxed) {
                 match rx.recv_timeout(Duration::from_millis(12)) {
                     Ok(chunk) => {
-                        if out_rate == AUDIO_SAMPLE_RATE {
-                            pending.extend_from_slice(&chunk);
-                        } else {
-                            // Linear resample from 48 kHz stereo to device mix rate
-                            let in_frames = chunk.len() / 2;
-                            if in_frames >= 2 {
-                                let ratio = AUDIO_SAMPLE_RATE as f64 / out_rate as f64;
-                                let out_frames = ((in_frames as f64) / ratio).round() as usize;
-                                for i in 0..out_frames {
-                                    let pos = i as f64 * ratio;
-                                    let idx = (pos as usize).min(in_frames - 2);
-                                    let frac = (pos - idx as f64) as f32;
-                                    let l = chunk[idx * 2] * (1.0 - frac)
-                                        + chunk[(idx + 1) * 2] * frac;
-                                    let r = chunk[idx * 2 + 1] * (1.0 - frac)
-                                        + chunk[(idx + 1) * 2 + 1] * frac;
-                                    pending.push(l);
-                                    pending.push(r);
+                        if let Some((rs, chunk_size, pl, pr)) = mon_resampler.as_mut() {
+                            for frame in chunk.as_chunks::<2>().0 {
+                                pl.push_back(frame[0]);
+                                pr.push_back(frame[1]);
+                            }
+                            while pl.len() >= *chunk_size {
+                                let mut in_l = Vec::with_capacity(*chunk_size);
+                                let mut in_r = Vec::with_capacity(*chunk_size);
+                                for _ in 0..*chunk_size {
+                                    in_l.push(pl.pop_front().unwrap_or(0.0));
+                                    in_r.push(pr.pop_front().unwrap_or(0.0));
+                                }
+                                if let Ok(out) = rs.process(&[in_l, in_r], None)
+                                    && out.len() >= 2
+                                {
+                                    let frames = out[0].len().min(out[1].len());
+                                    for i in 0..frames {
+                                        pending.push(out[0][i]);
+                                        pending.push(out[1][i]);
+                                    }
                                 }
                             }
+                        } else {
+                            pending.extend_from_slice(&chunk);
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {}

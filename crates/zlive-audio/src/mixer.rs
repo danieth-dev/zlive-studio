@@ -18,33 +18,71 @@ use crate::aac::{
     AAC_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, AacEncoder, EncodedAudioPacket,
 };
 use crate::capture::{CaptureTarget, WasapiCaptureHandle};
-use crate::dsp::ChannelDspState;
+use crate::dsp::{ChannelDspState, DspTelemetry};
 use crate::monitor::WasapiMonitorOutput;
+use crate::tts::{TtsEngine, TtsPlaybackQueue, TtsRequest};
 
 pub const MAX_RECORD_TRACKS: usize = 4;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct ChannelMeter {
     pub peak_l: f32,
     pub peak_r: f32,
+    pub input_peak_db: f32,
+    pub gate_open: bool,
+    pub comp_gr_db: f32,
 }
 
-#[derive(Default)]
+impl Default for ChannelMeter {
+    fn default() -> Self {
+        Self {
+            peak_l: 0.0,
+            peak_r: 0.0,
+            input_peak_db: -120.0,
+            gate_open: true,
+            comp_gr_db: 0.0,
+        }
+    }
+}
+
 struct AtomicMeter {
     peak_l_bits: AtomicU32,
     peak_r_bits: AtomicU32,
+    input_peak_db_bits: AtomicU32,
+    gate_open: AtomicBool,
+    comp_gr_db_bits: AtomicU32,
+}
+
+impl Default for AtomicMeter {
+    fn default() -> Self {
+        Self {
+            peak_l_bits: AtomicU32::new(0),
+            peak_r_bits: AtomicU32::new(0),
+            input_peak_db_bits: AtomicU32::new((-120.0f32).to_bits()),
+            gate_open: AtomicBool::new(true),
+            comp_gr_db_bits: AtomicU32::new(0),
+        }
+    }
 }
 
 impl AtomicMeter {
-    fn store(&self, l: f32, r: f32) {
+    fn store(&self, l: f32, r: f32, tel: DspTelemetry) {
         self.peak_l_bits.store(l.to_bits(), Ordering::Relaxed);
         self.peak_r_bits.store(r.to_bits(), Ordering::Relaxed);
+        self.input_peak_db_bits
+            .store(tel.input_peak_db.to_bits(), Ordering::Relaxed);
+        self.gate_open.store(tel.gate_open, Ordering::Relaxed);
+        self.comp_gr_db_bits
+            .store(tel.comp_gr_db.to_bits(), Ordering::Relaxed);
     }
 
     fn load(&self) -> ChannelMeter {
         ChannelMeter {
             peak_l: f32::from_bits(self.peak_l_bits.load(Ordering::Relaxed)),
             peak_r: f32::from_bits(self.peak_r_bits.load(Ordering::Relaxed)),
+            input_peak_db: f32::from_bits(self.input_peak_db_bits.load(Ordering::Relaxed)),
+            gate_open: self.gate_open.load(Ordering::Relaxed),
+            comp_gr_db: f32::from_bits(self.comp_gr_db_bits.load(Ordering::Relaxed)),
         }
     }
 }
@@ -57,9 +95,11 @@ pub struct AudioRecordingTap {
 }
 
 /// Active live-streaming AAC tap attached to `AudioEngine` while multistreaming.
-/// Mixes only channels with `stream_enabled == true` (enabling DMCA-safe music exclusion).
+/// Mixes only channels with `stream_enabled == true` (track 0) and optionally a VOD-safe
+/// mix excluding `vod_excluded == true` channels (track 1, for Twitch VOD Track).
 pub struct AudioStreamTap {
     pub bitrate_bps: u32,
+    pub vod_track_enabled: bool,
     pub tx: mpsc::SyncSender<EncodedAudioPacket>,
 }
 
@@ -70,6 +110,7 @@ struct ActiveTap {
 
 struct ActiveStreamTap {
     encoder: AacEncoder,
+    vod_encoder: Option<AacEncoder>,
     tx: mpsc::SyncSender<EncodedAudioPacket>,
 }
 
@@ -83,6 +124,7 @@ pub struct AudioEngine {
     pending_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
     pending_replay_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
     pending_stream_tap: Arc<Mutex<Option<Option<AudioStreamTap>>>>,
+    tts: Arc<TtsEngine>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -94,6 +136,7 @@ impl AudioEngine {
         let pending_tap = Arc::new(Mutex::new(None));
         let pending_replay_tap = Arc::new(Mutex::new(None));
         let pending_stream_tap = Arc::new(Mutex::new(None));
+        let tts = Arc::new(TtsEngine::start());
 
         let stop_bg = Arc::clone(&stop);
         let configs_bg = Arc::clone(&configs);
@@ -101,6 +144,7 @@ impl AudioEngine {
         let tap_bg = Arc::clone(&pending_tap);
         let replay_tap_bg = Arc::clone(&pending_replay_tap);
         let stream_tap_bg = Arc::clone(&pending_stream_tap);
+        let tts_queue_bg = tts.playback_queue();
 
         let join = thread::Builder::new()
             .name("zlive-audio-mixer".to_string())
@@ -111,6 +155,7 @@ impl AudioEngine {
                     tap_bg,
                     replay_tap_bg,
                     stream_tap_bg,
+                    tts_queue_bg,
                     stop_bg,
                 );
             })
@@ -123,8 +168,21 @@ impl AudioEngine {
             pending_tap,
             pending_replay_tap,
             pending_stream_tap,
+            tts,
             join,
         }
+    }
+
+    pub fn speak_tts(&self, req: TtsRequest) {
+        self.tts.speak(req);
+    }
+
+    pub fn skip_tts(&self) {
+        self.tts.skip_current();
+    }
+
+    pub fn clear_tts(&self) {
+        self.tts.clear_all();
     }
 
     pub fn update_channels(&self, channels: &[AudioChannelConfig]) {
@@ -188,13 +246,18 @@ impl Drop for AudioEngine {
     }
 }
 
+enum ChannelInput {
+    Wasapi(WasapiCaptureHandle),
+    Tts(TtsPlaybackQueue),
+}
+
 struct LiveChannel {
     kind_signature: String,
-    capture: WasapiCaptureHandle,
+    input: ChannelInput,
     meter: Arc<AtomicMeter>,
     dsp: ChannelDspState,
     pcm_buf: Vec<f32>,
-    post_fx_db: f32,
+    telemetry: DspTelemetry,
     smoothed_l: f32,
     smoothed_r: f32,
 }
@@ -206,25 +269,31 @@ fn kind_signature(kind: &AudioSourceKind) -> String {
         AudioSourceKind::Application { exe_name, pid_hint, .. } => {
             format!("app:{exe_name}:{pid_hint}")
         }
+        AudioSourceKind::GameGroup { exe_names } => format!("game:{}", exe_names.join(",")),
+        AudioSourceKind::Tts => "tts".to_string(),
     }
 }
 
-fn target_from_kind(kind: &AudioSourceKind) -> CaptureTarget {
+fn target_from_kind(kind: &AudioSourceKind) -> Option<CaptureTarget> {
     match kind {
-        AudioSourceKind::Microphone { device_id } => CaptureTarget::Microphone {
+        AudioSourceKind::Microphone { device_id } => Some(CaptureTarget::Microphone {
             device_id: device_id.clone(),
-        },
-        AudioSourceKind::SystemAudio { exclude_self } => CaptureTarget::SystemLoopback {
+        }),
+        AudioSourceKind::SystemAudio { exclude_self } => Some(CaptureTarget::SystemLoopback {
             exclude_self: *exclude_self,
-        },
+        }),
         AudioSourceKind::Application {
             exe_name,
             pid_hint,
             ..
-        } => CaptureTarget::ProcessLoopback {
+        } => Some(CaptureTarget::ProcessLoopback {
             pid: *pid_hint,
             exe_name: exe_name.clone(),
-        },
+        }),
+        AudioSourceKind::GameGroup { exe_names } => Some(CaptureTarget::GameGroup {
+            exe_names: exe_names.clone(),
+        }),
+        AudioSourceKind::Tts => None,
     }
 }
 
@@ -281,6 +350,7 @@ fn mixer_thread_loop(
     pending_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
     pending_replay_tap: Arc<Mutex<Option<Option<AudioRecordingTap>>>>,
     pending_stream_tap: Arc<Mutex<Option<Option<AudioStreamTap>>>>,
+    tts_queue: TtsPlaybackQueue,
     stop: Arc<AtomicBool>,
 ) {
     // SAFETY: Raises mixer thread priority via Windows MMCSS "Pro Audio" so games never starve audio.
@@ -298,6 +368,7 @@ fn mixer_thread_loop(
 
     let mut track_buses = vec![vec![0.0f32; AAC_FRAME_SAMPLES * 2]; MAX_RECORD_TRACKS];
     let mut stream_bus = vec![0.0f32; AAC_FRAME_SAMPLES * 2];
+    let mut vod_bus = vec![0.0f32; AAC_FRAME_SAMPLES * 2];
     let mut cue_bus = vec![0.0f32; AAC_FRAME_SAMPLES * 2];
 
     // Exact 1024-sample AAC block duration at 48 kHz = 21.333333 ms
@@ -380,18 +451,37 @@ fn mixer_thread_loop(
         if let Ok(mut slot) = pending_stream_tap.lock()
             && let Some(command) = slot.take()
         {
-            if let Some(mut old_tap) = active_stream_tap.take()
-                && let Ok(pkts) = old_tap.encoder.flush()
-            {
-                for p in pkts {
-                    let _ = old_tap.tx.try_send(p);
+            if let Some(mut old_tap) = active_stream_tap.take() {
+                if let Ok(pkts) = old_tap.encoder.flush() {
+                    for p in pkts {
+                        let _ = old_tap.tx.try_send(p);
+                    }
+                }
+                if let Some(mut vod_enc) = old_tap.vod_encoder
+                    && let Ok(pkts) = vod_enc.flush()
+                {
+                    for p in pkts {
+                        let _ = old_tap.tx.try_send(p);
+                    }
                 }
             }
             if let Some(new_tap) = command {
                 match AacEncoder::new(0, new_tap.bitrate_bps) {
                     Ok(encoder) => {
+                        let vod_encoder = if new_tap.vod_track_enabled {
+                            match AacEncoder::new(1, new_tap.bitrate_bps) {
+                                Ok(enc) => Some(enc),
+                                Err(err) => {
+                                    warn!("Failed initializing Twitch VOD AAC encoder: {err:#}");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         active_stream_tap = Some(ActiveStreamTap {
                             encoder,
+                            vod_encoder,
                             tx: new_tap.tx,
                         });
                     }
@@ -422,16 +512,19 @@ fn mixer_thread_loop(
                 if let Ok(mut mguard) = meters.write() {
                     mguard.insert(ch.id.clone(), Arc::clone(&meter));
                 }
-                let capture = WasapiCaptureHandle::start(target_from_kind(&ch.kind));
+                let input = match target_from_kind(&ch.kind) {
+                    Some(target) => ChannelInput::Wasapi(WasapiCaptureHandle::start(target)),
+                    None => ChannelInput::Tts(tts_queue.clone()),
+                };
                 live_channels.insert(
                     ch.id.clone(),
                     LiveChannel {
                         kind_signature: sig,
-                        capture,
+                        input,
                         meter,
                         dsp: ChannelDspState::default(),
                         pcm_buf: vec![0.0f32; AAC_FRAME_SAMPLES * 2],
-                        post_fx_db: -120.0,
+                        telemetry: DspTelemetry::default(),
                         smoothed_l: 0.0,
                         smoothed_r: 0.0,
                     },
@@ -444,6 +537,7 @@ fn mixer_thread_loop(
             bus.fill(0.0);
         }
         stream_bus.fill(0.0);
+        vod_bus.fill(0.0);
         cue_bus.fill(0.0);
 
         let default_mic_id = snapshot
@@ -456,8 +550,14 @@ fn mixer_thread_loop(
             let Some(live) = live_channels.get_mut(&ch.id) else {
                 continue;
             };
-            live.capture.ring().pop_into(&mut live.pcm_buf);
-            live.post_fx_db = live.dsp.process_primary(&mut live.pcm_buf, &ch.filters);
+            match &live.input {
+                ChannelInput::Wasapi(capture) => {
+                    capture.set_mic_routing(ch.filters.input_routing);
+                    capture.ring().pop_into(&mut live.pcm_buf);
+                }
+                ChannelInput::Tts(queue) => queue.pop_into(&mut live.pcm_buf),
+            }
+            live.telemetry = live.dsp.process_primary(&mut live.pcm_buf, &ch.filters);
         }
 
         // Pass 2: apply sidechain ducking, channel gain, VU meters, and route to buses + CUE monitor
@@ -471,7 +571,7 @@ fn mixer_thread_loop(
                     .or(default_mic_id.as_deref());
                 tid.filter(|&id| id != ch.id)
                     .and_then(|id| live_channels.get(id))
-                    .map(|l| l.post_fx_db)
+                    .map(|l| l.telemetry.post_fx_db)
             } else {
                 None
             };
@@ -500,12 +600,15 @@ fn mixer_thread_loop(
             } else {
                 live.smoothed_r * 0.84
             };
-            live.meter.store(live.smoothed_l, live.smoothed_r);
+            live.meter.store(live.smoothed_l, live.smoothed_r, live.telemetry);
 
             if gain > 0.0 {
                 mix_into_tracks(&live.pcm_buf, ch.record_tracks, &mut track_buses);
                 if ch.stream_enabled {
                     mix_into_bus(&live.pcm_buf, &mut stream_bus);
+                    if !ch.vod_excluded {
+                        mix_into_bus(&live.pcm_buf, &mut vod_bus);
+                    }
                 }
                 if ch.monitor_cue {
                     any_cue = true;
@@ -569,6 +672,17 @@ fn mixer_thread_loop(
                 }
                 Err(err) => warn!("AAC stream encode error: {err:#}"),
             }
+            if let Some(vod_enc) = stap.vod_encoder.as_mut() {
+                soft_limit_in_place(&mut vod_bus);
+                match vod_enc.encode_f32(&vod_bus) {
+                    Ok(pkts) => {
+                        for p in pkts {
+                            let _ = stap.tx.try_send(p);
+                        }
+                    }
+                    Err(err) => warn!("AAC VOD track encode error: {err:#}"),
+                }
+            }
         }
 
         // 5. Drift-free high-res wait until next 21.333 ms AAC block boundary
@@ -604,11 +718,18 @@ fn mixer_thread_loop(
             }
         }
     }
-    if let Some(mut stap) = active_stream_tap.take()
-        && let Ok(pkts) = stap.encoder.flush()
-    {
-        for p in pkts {
-            let _ = stap.tx.try_send(p);
+    if let Some(mut stap) = active_stream_tap.take() {
+        if let Ok(pkts) = stap.encoder.flush() {
+            for p in pkts {
+                let _ = stap.tx.try_send(p);
+            }
+        }
+        if let Some(mut vod_enc) = stap.vod_encoder
+            && let Ok(pkts) = vod_enc.flush()
+        {
+            for p in pkts {
+                let _ = stap.tx.try_send(p);
+            }
         }
     }
 
