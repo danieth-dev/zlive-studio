@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ZLive Studio — Transmite y disfruta.</title>
+  <title>ZLive Studio — Transmite y disfruta</title>
   <meta name="description" content="Un estudio de directo y grabación nativo para Windows 11. Hecho en Rust para que todo fluya." />
-  <meta property="og:title" content="ZLive Studio — Transmite y disfruta." />
-  <meta property="og:description" content="Estudio de directo y grabación nativo para Windows 11 en Rust y Direct3D 11. Lienzo dual 16:9 + 9:16, Multistream y mezclador WASAPI." />
-  <meta property="og:image" content="./images/zlive-view-doble.png" />
+  <meta property="og:title" content="ZLive Studio — Transmite y disfruta" />
+  <meta property="og:description" content="Estudio de directo y grabación nativo para Windows 11 en Rust y Direct3D 11. Lienzo dual 16:9 + 9:16, multistream y mezclador WASAPI." />
+  <meta property="og:image" content="https://danieth-dev.github.io/zlive-studio/images/zlive-view-doble.png" />
   <meta property="og:type" content="website" />
   <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
   <script id="tailwind-config" src="./tailwind.config.js"></script>
@@ -16,6 +16,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
   <style>
     [hidden] { display: none !important; }
+    summary::-webkit-details-marker { display: none; }
     @media (prefers-reduced-motion: no-preference) {
       html { scroll-behavior: smooth; }
     }
@@ -92,6 +93,13 @@
       animation: lava-drift-b 26s ease-in-out infinite alternate;
       will-change: transform;
     }
+    .glass-nav {
+      background: rgba(17, 17, 20, 0.56);
+      -webkit-backdrop-filter: blur(20px) saturate(150%);
+      backdrop-filter: blur(20px) saturate(150%);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      box-shadow: 0 10px 32px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    }
   </style>
 </head>
 <body class="bg-canvas text-text-primary min-h-screen antialiased selection:bg-accent-soft selection:text-accent-text relative overflow-x-hidden">
@@ -104,9 +112,9 @@
 
   <div class="relative z-10 min-h-screen flex flex-col">
 
-    <!-- Floating Rounded Rectangular Navbar -->
-    <div class="sticky top-0 z-50 pt-4 px-4 sm:px-6 pointer-events-none">
-      <header class="max-w-[1200px] mx-auto rounded-bar bg-panel/95 backdrop-blur-md border border-border-subtle px-4 sm:px-5 h-14 flex items-center justify-between gap-4 sm:gap-6 pointer-events-auto shadow-lg">
+    <!-- Floating Rounded Rectangular Glass Navbar -->
+    <div class="sticky top-0 z-50 pt-3 sm:pt-4 px-4 sm:px-6 pointer-events-none">
+      <header class="glass-nav max-w-[1200px] mx-auto rounded-bar px-4 sm:px-5 h-14 flex items-center justify-between gap-4 sm:gap-6 pointer-events-auto">
         <a href="#" class="flex items-center gap-2.5 shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
           <div class="w-7 h-7 rounded-md bg-elevated border border-border-strong flex items-center justify-center relative">
             <svg class="w-3.5 h-3.5 text-accent" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -119,6 +127,7 @@
 
         <nav aria-label="Navegación principal" class="hidden md:flex items-center gap-8 text-[13px] font-medium text-text-secondary">
           <a href="#modos" class="hover:text-text-primary transition-colors rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">Vistas</a>
+          <a href="#faq" class="hover:text-text-primary transition-colors rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">FAQ</a>
           <a href="https://github.com/danieth-dev/zlive-studio" target="_blank" rel="noopener noreferrer" class="hover:text-text-primary transition-colors inline-flex items-center gap-1 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
             <span>GitHub</span>
             <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -189,13 +198,13 @@
         </div>
       </section>
 
-      <!-- Section 2: Snappy Scroll-Driven View Mode Showcase (Sticky Stage) -->
-      <section id="modos" class="scroll-mt-20 relative lg:min-h-[200vh] px-4 sm:px-6">
+      <!-- Section 2: Snappy Scroll-Driven View Mode Showcase (Responsive Sticky Stage) -->
+      <section id="modos" class="scroll-mt-20 relative min-h-[190vh] lg:min-h-[200vh] px-4 sm:px-6">
         <!-- Sticky Central Stage -->
-        <div id="modos-stage" class="lg:sticky lg:top-20 py-10 z-10 transition-[opacity,filter,transform] duration-300 ease-out will-change-[opacity,filter,transform]">
-          <div class="max-w-[1200px] mx-auto flex flex-col gap-6">
+        <div id="modos-stage" class="sticky top-[4.5rem] lg:top-20 py-6 sm:py-10 z-10 transition-[opacity,filter,transform] duration-300 ease-out will-change-[opacity,filter,transform]">
+          <div class="max-w-[1200px] mx-auto flex flex-col gap-4 sm:gap-6">
             <!-- Top Bar: Heading + Floating Mode Pill -->
-            <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4 sm:gap-6">
+            <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3 sm:gap-6">
               <div class="flex flex-col gap-1">
                 <h2 class="text-2xl sm:text-[28px] leading-tight font-bold tracking-tight text-text-primary">
                   Tres vistas, un mismo ritmo
@@ -222,12 +231,22 @@
               </div>
             </div>
 
-            <!-- Stage Grid: 3 Clickable Chapters + Real Screenshot Window -->
+            <!-- Mobile Compact Progress Indicator -->
+            <div class="flex lg:hidden items-center justify-between px-0.5">
+              <span data-step-label class="font-mono text-[11px] text-text-secondary tabular-nums">01 / 03</span>
+              <div class="flex items-center gap-1.5 w-28" aria-hidden="true">
+                <span data-progress-bar="0" class="h-1 flex-1 rounded-full bg-accent transition-colors"></span>
+                <span data-progress-bar="1" class="h-1 flex-1 rounded-full bg-border-subtle transition-colors"></span>
+                <span data-progress-bar="2" class="h-1 flex-1 rounded-full bg-border-subtle transition-colors"></span>
+              </div>
+            </div>
+
+            <!-- Stage Grid: 3 Clickable Chapters (Desktop) + Real Screenshot Window -->
             <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
               <!-- Chapter Selectors + Subtle 3-Step Scroll Progress -->
-              <div class="lg:col-span-4 flex flex-col gap-3 order-2 lg:order-1">
+              <div class="hidden lg:flex lg:col-span-4 flex-col gap-3 order-2 lg:order-1">
                 <div class="flex items-center justify-between px-1 pb-1">
-                  <span id="showcase-step-label" class="font-mono text-[11px] text-text-secondary tabular-nums">01 / 03</span>
+                  <span data-step-label class="font-mono text-[11px] text-text-secondary tabular-nums">01 / 03</span>
                   <div class="flex items-center gap-1.5 w-28" aria-hidden="true">
                     <span data-progress-bar="0" class="h-1 flex-1 rounded-full bg-accent transition-colors"></span>
                     <span data-progress-bar="1" class="h-1 flex-1 rounded-full bg-border-subtle transition-colors"></span>
@@ -283,8 +302,8 @@
           </div>
         </div>
 
-        <!-- Scroll Sentinels for IntersectionObserver -->
-        <div class="hidden lg:flex absolute inset-x-0 top-0 bottom-0 pointer-events-none flex-col" aria-hidden="true">
+        <!-- Scroll Sentinels (Responsive: Mobile + Desktop) -->
+        <div class="flex absolute inset-x-0 top-0 bottom-0 pointer-events-none flex-col" aria-hidden="true">
           <div class="flex-1" data-scroll-sentinel="0"></div>
           <div class="flex-1" data-scroll-sentinel="1"></div>
           <div class="flex-1" data-scroll-sentinel="2"></div>
@@ -292,14 +311,14 @@
       </section>
 
       <!-- Section 3: Editorial Explanation (Appears After Views Fade) -->
-      <section id="que-tiene" class="scroll-mt-24 lg:-mt-[28vh] pt-8 sm:pt-12 pb-16 px-4 sm:px-6 relative z-20">
+      <section id="que-tiene" class="scroll-mt-24 -mt-[22vh] lg:-mt-[28vh] pt-8 sm:pt-12 pb-16 px-4 sm:px-6 relative z-20">
         <div class="w-full max-w-[680px] mx-auto flex flex-col gap-10">
           <div class="reveal-item flex flex-col gap-2 text-center items-center">
             <h2 class="text-2xl sm:text-[34px] leading-tight font-bold tracking-tight text-text-primary">
               Pensado para el streaming
             </h2>
             <p class="text-[15px] sm:text-[16px] leading-relaxed text-text-secondary max-w-[540px]">
-              Todo lo que necesitas mientras estás en vivo, sin plugins ni configuraciones eternas.
+              Todo lo que necesitas mientras estás en vivo, sin plugins ni complicaciones.
             </p>
           </div>
 
@@ -308,15 +327,15 @@
               <span class="w-7 shrink-0 font-mono text-[13px] text-accent-text">01</span>
               <div class="flex flex-col gap-1">
                 <h3 class="text-[18px] sm:text-[20px] font-semibold text-text-primary">Transmite en la forma que quieras</h3>
-                <p class="text-[15px] leading-relaxed text-text-secondary">Trabaja tu directo en horizontal y vertical, ambos al mismo tiempo o por separado — tú eliges. También puedes grabar uno o los dos formatos en MP4 resistente a cortes, con Modo Eco para aprovechar la misma codificación del directo.</p>
+                <p class="text-[15px] leading-relaxed text-text-secondary">Trabaja tu directo en horizontal y vertical, ambos al mismo tiempo o por separado. Tú eliges. También puedes grabar uno o los dos formatos en MP4 resistente a cortes, con Modo Eco para aprovechar la misma codificación del directo.</p>
               </div>
             </div>
 
             <div class="reveal-item flex items-baseline gap-5">
               <span class="w-7 shrink-0 font-mono text-[13px] text-accent-text">02</span>
               <div class="flex flex-col gap-1">
-                <h3 class="text-[18px] sm:text-[20px] font-semibold text-text-primary">Haz Multistream donde quieras</h3>
-                <p class="text-[15px] leading-relaxed text-text-secondary">Twitch, YouTube, Kick, TikTok o cualquier servidor RTMP/RTMPS — tú eliges dónde. Añade, edita o reconecta un destino mientras estás al aire sin cortar los demás, y prueba tu conexión en Twitch antes de salir en vivo.</p>
+                <h3 class="text-[18px] sm:text-[20px] font-semibold text-text-primary">Haz multistream donde quieras</h3>
+                <p class="text-[15px] leading-relaxed text-text-secondary">Twitch, YouTube, Kick, TikTok o cualquier servidor RTMP/RTMPS. Tú eliges dónde. Añade, edita o reconecta un destino mientras estás al aire sin cortar los demás, y prueba tu conexión en Twitch antes de salir en vivo.</p>
               </div>
             </div>
 
@@ -381,7 +400,7 @@
                 <span class="font-mono text-text-secondary transition-transform duration-200 group-open:rotate-45">+</span>
               </summary>
               <p class="pt-2.5 text-[14px] sm:text-[15px] leading-relaxed text-text-secondary">
-                No. ZLive Studio captura juegos y ventanas usando la captura nativa de Windows (Windows Graphics Capture) sin inyectar DLLs ni usar hooks intrusivos.
+                No. ZLive Studio captura juegos y ventanas de forma nativa en Windows (Windows Graphics Capture) sin inyectar DLLs ni usar hooks intrusivos.
               </p>
             </details>
 
@@ -450,7 +469,7 @@
 
       var imgEl = document.getElementById('showcase-img');
       var descEl = document.getElementById('showcase-desc');
-      var stepLabel = document.getElementById('showcase-step-label');
+      var stepLabels = document.querySelectorAll('[data-step-label]');
       var modeBtns = document.querySelectorAll('[data-mode-btn]');
       var modeDots = document.querySelectorAll('[data-mode-dot]');
       var chapterCards = document.querySelectorAll('[data-chapter-card]');
@@ -498,21 +517,23 @@
       function updateUI(index) {
         var mode = modes[index];
         descEl.textContent = mode.desc;
-        if (stepLabel) {
-          stepLabel.textContent = '0' + (index + 1) + ' / 03';
-        }
+        stepLabels.forEach(function (el) {
+          el.textContent = '0' + (index + 1) + ' / 03';
+        });
 
         if (prefersReducedMotion) {
           imgEl.src = mode.src;
           imgEl.alt = mode.alt;
         } else {
           imgEl.classList.remove('opacity-100');
-          imgEl.classList.add('opacity-50');
+          imgEl.classList.add('opacity-40');
           imgEl.src = mode.src;
           imgEl.alt = mode.alt;
           requestAnimationFrame(function () {
-            imgEl.classList.remove('opacity-50');
-            imgEl.classList.add('opacity-100');
+            requestAnimationFrame(function () {
+              imgEl.classList.remove('opacity-40');
+              imgEl.classList.add('opacity-100');
+            });
           });
         }
 
@@ -542,8 +563,8 @@
           badge.classList.toggle('hidden', i !== index);
         });
 
-        progressBars.forEach(function (bar, i) {
-          var isSelected = i === index;
+        progressBars.forEach(function (bar) {
+          var isSelected = Number(bar.getAttribute('data-progress-bar')) === index;
           bar.classList.toggle('bg-accent', isSelected);
           bar.classList.toggle('bg-border-subtle', !isSelected);
         });
@@ -556,7 +577,7 @@
           scrollLockTimer = setTimeout(function () {
             isManualScrollLocked = false;
           }, 750);
-          if (sentinels[index] && window.innerWidth >= 1024) {
+          if (sentinels[index]) {
             sentinels[index].scrollIntoView({
               behavior: prefersReducedMotion ? 'auto' : 'smooth',
               block: 'center'
@@ -597,14 +618,7 @@
       var modosStage = document.getElementById('modos-stage');
 
       function handleShowcaseScroll() {
-        if (!modosSection || !modosStage || window.innerWidth < 1024) {
-          if (modosStage) {
-            modosStage.style.opacity = '';
-            modosStage.style.filter = '';
-            modosStage.style.transform = '';
-          }
-          return;
-        }
+        if (!modosSection || !modosStage) return;
         var rect = modosSection.getBoundingClientRect();
         var scrollable = Math.max(1, modosSection.offsetHeight - window.innerHeight);
         var scrolled = Math.min(Math.max(-rect.top, 0), scrollable);
@@ -629,6 +643,7 @@
 
       window.addEventListener('scroll', handleShowcaseScroll, { passive: true });
       window.addEventListener('resize', handleShowcaseScroll, { passive: true });
+      handleShowcaseScroll();
 
       var revealItems = document.querySelectorAll('.reveal-item');
       if ('IntersectionObserver' in window && revealItems.length) {
