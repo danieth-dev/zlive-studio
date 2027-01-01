@@ -24,6 +24,96 @@ impl RtmpScheme {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSrtUrl {
+    pub host: String,
+    pub port: u16,
+    pub stream_id: Option<String>,
+    pub latency_ms: u16,
+}
+
+impl ParsedSrtUrl {
+    pub const DEFAULT_PORT: u16 = 9000;
+    pub const DEFAULT_LATENCY_MS: u16 = 120;
+
+    /// Parses an `srt://host:port[?streamid=...&latency=...]` URL, falling back to `stream_key`
+    /// as the SRT `streamid` when no `streamid` query parameter is provided.
+    pub fn parse(server_url: &str, stream_key: &str) -> Result<Self> {
+        let raw_url = server_url.trim();
+        let rest = strip_prefix_ignore_ascii_case(raw_url, "srt://")
+            .ok_or_else(|| anyhow!("La URL SRT debe comenzar por srt:// (recibido: {raw_url})"))?;
+
+        let (authority, query) = match rest.find('?') {
+            Some(q_idx) => (rest[..q_idx].trim_end_matches('/'), &rest[q_idx + 1..]),
+            None => (rest.trim_end_matches('/'), ""),
+        };
+
+        if authority.is_empty() {
+            return Err(anyhow!("Falta el host en la URL SRT"));
+        }
+
+        let (host, port, _) = parse_authority(authority, Self::DEFAULT_PORT)?;
+        if host.is_empty() {
+            return Err(anyhow!("Host SRT inválido"));
+        }
+
+        let mut stream_id = None;
+        let mut latency_ms = Self::DEFAULT_LATENCY_MS;
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k.eq_ignore_ascii_case("streamid") && !v.is_empty() {
+                    stream_id = Some(v.to_string());
+                } else if k.eq_ignore_ascii_case("latency")
+                    && let Ok(ms) = v.parse::<u16>()
+                {
+                    latency_ms = ms.clamp(20, 4000);
+                }
+            }
+        }
+
+        if stream_id.is_none() {
+            let trimmed_key = stream_key.trim();
+            if !trimmed_key.is_empty() {
+                stream_id = Some(trimmed_key.to_string());
+            }
+        }
+
+        Ok(Self {
+            host,
+            port,
+            stream_id,
+            latency_ms,
+        })
+    }
+
+    pub fn socket_addr_string(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamTargetUrl {
+    Rtmp(ParsedRtmpUrl),
+    Srt(ParsedSrtUrl),
+}
+
+impl StreamTargetUrl {
+    pub fn parse_destination(dest: &DestinationConfig) -> Result<Self> {
+        if strip_prefix_ignore_ascii_case(dest.server_url.trim(), "srt://").is_some() {
+            Ok(Self::Srt(ParsedSrtUrl::parse(
+                &dest.server_url,
+                &dest.stream_key,
+            )?))
+        } else {
+            Ok(Self::Rtmp(ParsedRtmpUrl::parse_destination(dest)?))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedRtmpUrl {
     pub scheme: RtmpScheme,
     pub host: String,
@@ -250,5 +340,21 @@ mod tests {
         yt.platform = PlatformKind::YouTube;
         let p4 = ParsedRtmpUrl::parse_destination(&yt).unwrap();
         assert_eq!(p4.stream_key, "live_abc");
+    }
+
+    #[test]
+    fn parses_srt_urls_with_streamid_and_latency() {
+        let srt = ParsedSrtUrl::parse("srt://ingest.example.com:9001?latency=200", "secret_sid")
+            .unwrap();
+        assert_eq!(srt.host, "ingest.example.com");
+        assert_eq!(srt.port, 9001);
+        assert_eq!(srt.latency_ms, 200);
+        assert_eq!(srt.stream_id.as_deref(), Some("secret_sid"));
+
+        let srt2 = ParsedSrtUrl::parse("srt://127.0.0.1?streamid=#!::r=live/test,m=publish", "")
+            .unwrap();
+        assert_eq!(srt2.port, 9000);
+        assert_eq!(srt2.latency_ms, 120);
+        assert_eq!(srt2.stream_id.as_deref(), Some("#!::r=live/test,m=publish"));
     }
 }

@@ -10,4 +10,5 @@ pub struct EngineTelemetry {
     pub active_nvenc_sessions: u32,
     pub stream_kbps: u32,
     pub record_kbps: u32,
+    pub av1_supported: bool,
 }

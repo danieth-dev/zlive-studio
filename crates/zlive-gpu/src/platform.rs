@@ -8,7 +8,9 @@ use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
     THREAD_PRIORITY_HIGHEST,
 };
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+};
 use windows::core::PCWSTR;
 
 /// Attaches the process to its parent console (if any) so a `windows_subsystem = "windows"`
@@ -102,6 +104,7 @@ fn focus_existing_window(window_title: &str) {
         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title_wide.as_ptr()))
             && !hwnd.0.is_null()
         {
+            let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
         }

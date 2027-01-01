@@ -1,9 +1,12 @@
 use zlive_core::VideoCodec;
-use zlive_encode::nalu::{annex_b_to_mp4_sample, build_avcc_from_annex_b, build_hvcc_from_annex_b};
+use zlive_encode::nalu::{
+    annex_b_to_mp4_sample, build_av1c_from_obus, build_avcc_from_annex_b, build_hvcc_from_annex_b,
+};
 
 use crate::amf0::{Amf0Value, encode_values};
 
 const HEVC_FOURCC: [u8; 4] = *b"hvc1";
+const AV1_FOURCC: [u8; 4] = *b"av01";
 const AAC_FOURCC: [u8; 4] = *b"mp4a";
 
 /// Builds the RTMP `@setDataFrame` / `onMetaData` payload sent right after `NetStream.Publish.Start`.
@@ -17,8 +20,9 @@ pub fn build_on_metadata(
 ) -> Vec<u8> {
     let video_codec_id = match codec {
         VideoCodec::H264 => 7.0,
-        // Enhanced RTMP FourCC numeric value (`b"hvc1"` big-endian u32)
+        // Enhanced RTMP FourCC numeric value (`b"hvc1"` / `b"av01"` big-endian u32)
         VideoCodec::Hevc => u32::from_be_bytes(HEVC_FOURCC) as f64,
+        VideoCodec::Av1 => u32::from_be_bytes(AV1_FOURCC) as f64,
     };
 
     encode_values(&[
@@ -77,6 +81,15 @@ pub fn build_video_sequence_header_from_annex_b(
             out.extend_from_slice(&hvcc);
             Some(out)
         }
+        VideoCodec::Av1 => {
+            let av1c = build_av1c_from_obus(annex_b)?;
+            let mut out = Vec::with_capacity(5 + av1c.len());
+            // Enhanced RTMP: IsExHeader(0x80) | FrameType=1 (Keyframe << 4) | PacketType=0 (SequenceStart)
+            out.push(0x90);
+            out.extend_from_slice(&AV1_FOURCC);
+            out.extend_from_slice(&av1c);
+            Some(out)
+        }
     }
 }
 
@@ -114,6 +127,15 @@ pub fn build_video_frame_from_annex_b(
             // Enhanced RTMP: IsExHeader(0x80) | FrameType(1=key, 2=inter) | PacketType=1 (CodedFrames)
             out.push(if is_keyframe { 0x91 } else { 0xA1 });
             out.extend_from_slice(&HEVC_FOURCC);
+            out.extend_from_slice(&cts_bytes);
+            out.extend_from_slice(&mp4_nalus);
+            Some(out)
+        }
+        VideoCodec::Av1 => {
+            let mut out = Vec::with_capacity(8 + mp4_nalus.len());
+            // Enhanced RTMP: IsExHeader(0x80) | FrameType(1=key, 2=inter) | PacketType=1 (CodedFrames)
+            out.push(if is_keyframe { 0x91 } else { 0xA1 });
+            out.extend_from_slice(&AV1_FOURCC);
             out.extend_from_slice(&cts_bytes);
             out.extend_from_slice(&mp4_nalus);
             Some(out)
@@ -237,5 +259,23 @@ mod tests {
             vod_frm,
             vec![0x95, 0x01, b'm', b'p', b'4', b'a', 0x01, 0x21, 0x10, 0x04]
         );
+    }
+
+    #[test]
+    fn builds_av1_enhanced_rtmp_tags() {
+        let obu_stream = [
+            0x12, 0x00, // Temporal delimiter
+            0x0A, 0x04, 0x0A, 0x00, 0x00, 0x00, // Sequence header (profile 0, level 8)
+            0x32, 0x03, 0xAA, 0xBB, 0xCC, // Frame OBU
+        ];
+        let seq = build_video_sequence_header_from_annex_b(VideoCodec::Av1, &obu_stream)
+            .expect("AV1 seq header");
+        assert_eq!(&seq[..5], &[0x90, b'a', b'v', b'0', b'1']);
+        assert_eq!(seq[5], 0x81); // av1C marker + version
+
+        let frame = build_video_frame_from_annex_b(VideoCodec::Av1, true, 0, &obu_stream)
+            .expect("AV1 frame");
+        assert_eq!(&frame[..8], &[0x91, b'a', b'v', b'0', b'1', 0x00, 0x00, 0x00]);
+        assert_eq!(&frame[8..], &obu_stream[2..]);
     }
 }

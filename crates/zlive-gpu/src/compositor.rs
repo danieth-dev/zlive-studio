@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::{IDXGIKeyedMutex, IDXGIResource};
 use windows::core::{Interface, PCSTR};
 use zlive_core::{
-    CanvasKind, HORIZONTAL_HEIGHT, HORIZONTAL_WIDTH, LayerTransform, VERTICAL_HEIGHT,
+    CanvasKind, HORIZONTAL_HEIGHT, HORIZONTAL_WIDTH, LayerTransform, ScaleFilter, VERTICAL_HEIGHT,
     VERTICAL_WIDTH,
 };
 
@@ -88,9 +88,108 @@ float sd_rounded_box(float2 p, float2 half_size, float radius)
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
+float3 sample_bicubic_catmull_rom(float2 uv)
+{
+    float2 tex_size = max(canvas_and_src.zw, float2(1.0, 1.0));
+    float2 inv_tex = 1.0 / tex_size;
+    float2 sample_pos = uv * tex_size;
+    float2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
+    float2 f = sample_pos - tex_pos1;
+
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, float2(1e-5, 1e-5));
+
+    float2 tc0 = (tex_pos1 - 1.0) * inv_tex;
+    float2 tc3 = (tex_pos1 + 2.0) * inv_tex;
+    float2 tc12 = (tex_pos1 + offset12) * inv_tex;
+
+    float3 sum = 0.0;
+    sum += src_tex.SampleLevel(linear_samp, clamp(float2(tc0.x,  tc0.y),  0.0, 1.0), 0).rgb * (w0.x  * w0.y);
+    sum += src_tex.SampleLevel(linear_samp, clamp(float2(tc12.x, tc0.y),  0.0, 1.0), 0).rgb * (w12.x * w0.y);
+    sum += src_tex.SampleLevel(linear_samp, clamp(float2(tc3.x,  tc0.y),  0.0, 1.0), 0).rgb * (w3.x  * w0.y);
+
+    sum += src_tex.SampleLevel(linear_samp, clamp(float2(tc0.x,  tc12.y), 0.0, 1.0), 0).rgb * (w0.x  * w12.y);
+    sum += src_tex.SampleLevel(linear_samp, clamp(float2(tc12.x, tc12.y), 0.0, 1.0), 0).rgb * (w12.x * w12.y);
+    sum += src_tex.SampleLevel(linear_samp, clamp(float2(tc3.x,  tc12.y), 0.0, 1.0), 0).rgb * (w3.x  * w12.y);
+
+    sum += src_tex.SampleLevel(linear_samp, clamp(float2(tc0.x,  tc3.y),  0.0, 1.0), 0).rgb * (w0.x  * w3.y);
+    sum += src_tex.SampleLevel(linear_samp, clamp(float2(tc12.x, tc3.y),  0.0, 1.0), 0).rgb * (w12.x * w3.y);
+    sum += src_tex.SampleLevel(linear_samp, clamp(float2(tc3.x,  tc3.y),  0.0, 1.0), 0).rgb * (w3.x  * w3.y);
+
+    return saturate(sum);
+}
+
+float lanczos2_weight(float x)
+{
+    float ax = abs(x);
+    if (ax < 1e-4) {
+        return 1.0;
+    }
+    if (ax >= 2.0) {
+        return 0.0;
+    }
+    const float PI = 3.14159265;
+    float px = PI * ax;
+    return (2.0 * sin(px) * sin(px * 0.5)) / (px * px);
+}
+
+float3 sample_lanczos2(float2 uv)
+{
+    float2 tex_size = max(canvas_and_src.zw, float2(1.0, 1.0));
+    int2 max_coord = int2(tex_size) - int2(1, 1);
+    float2 sample_pos = uv * tex_size - 0.5;
+    int2 base = int2(floor(sample_pos));
+    float2 f = sample_pos - float2(base);
+
+    float wx[4];
+    float wy[4];
+    [unroll]
+    for (int k = 0; k < 4; k++) {
+        float d = float(k - 1);
+        wx[k] = lanczos2_weight(f.x - d);
+        wy[k] = lanczos2_weight(f.y - d);
+    }
+
+    float3 sum = 0.0;
+    float w_total = 0.0;
+    [unroll]
+    for (int j = 0; j < 4; j++) {
+        int cy = clamp(base.y + (j - 1), 0, max_coord.y);
+        [unroll]
+        for (int i = 0; i < 4; i++) {
+            int cx = clamp(base.x + (i - 1), 0, max_coord.x);
+            float w = wx[i] * wy[j];
+            sum += src_tex.Load(int3(cx, cy, 0)).rgb * w;
+            w_total += w;
+        }
+    }
+    return saturate(sum / max(w_total, 1e-5));
+}
+
+float3 sample_source_filtered(float2 uv)
+{
+    if (flags.y == 0u) {
+        return src_tex.Sample(linear_samp, uv).rgb;
+    }
+    float2 cropped_src = max(canvas_and_src.zw * abs(uv_bounds.zw - uv_bounds.xy), float2(1.0, 1.0));
+    bool is_downscale = (cropped_src.x > layer_rect.z * 1.04) || (cropped_src.y > layer_rect.w * 1.04);
+    if (!is_downscale) {
+        return src_tex.Sample(linear_samp, uv).rgb;
+    }
+    if (flags.y == 2u) {
+        return sample_lanczos2(uv);
+    }
+    return sample_bicubic_catmull_rom(uv);
+}
+
 float3 sample_cas(float2 uv, float sharpness)
 {
-    float3 c = src_tex.Sample(linear_samp, uv).rgb;
+    float3 c = sample_source_filtered(uv);
     if (sharpness <= 0.001) {
         return c;
     }
@@ -316,6 +415,7 @@ pub struct Compositor {
     rasterizer: ID3D11RasterizerState,
     effects: EffectPipeline,
     active_fade: Option<ActiveFade>,
+    scale_filter: ScaleFilter,
 }
 
 pub(crate) fn compile_hlsl(source: &str, entry: &str, target: &str) -> Result<Vec<u8>> {
@@ -460,8 +560,13 @@ impl Compositor {
                 rasterizer,
                 effects,
                 active_fade: None,
+                scale_filter: ScaleFilter::AutoBicubic,
             })
         }
+    }
+
+    pub fn set_scale_filter(&mut self, filter: ScaleFilter) {
+        self.scale_filter = filter;
     }
 
     /// Captures the current Horizontal and Vertical frames in VRAM (GPU-to-GPU copy) and begins
@@ -484,8 +589,21 @@ impl Compositor {
         });
     }
 
-    /// Renders all visible layers onto the chosen canvas (`Horizontal` or `Vertical`) directly in VRAM.
+    /// Renders all visible layers onto the chosen canvas (`Horizontal` or `Vertical`) directly in VRAM
+    /// and publishes the completed frame to the shared UI preview texture.
     pub fn render_canvas(&mut self, gpu: &GpuContext, canvas: CanvasKind, layers: &[DrawLayer<'_>]) {
+        self.render_canvas_with_preview(gpu, canvas, layers, true);
+    }
+
+    /// Renders all visible layers onto the chosen canvas (`Horizontal` or `Vertical`) directly in VRAM,
+    /// optionally skipping the keyed-mutex preview publication when the canvas is not visible in the UI.
+    pub fn render_canvas_with_preview(
+        &mut self,
+        gpu: &GpuContext,
+        canvas: CanvasKind,
+        layers: &[DrawLayer<'_>],
+        publish_preview: bool,
+    ) {
         let fade_prev_alpha = self.active_fade.as_ref().map(|f| {
             let t = (f.started.elapsed().as_secs_f32() / f.duration.as_secs_f32()).clamp(0.0, 1.0);
             // Smoothstep easing for cinematic studio fade.
@@ -626,7 +744,7 @@ impl Compositor {
                         layer.transform.style.contrast,
                         layer.transform.style.saturation,
                     ],
-                    flags: [mode, 0, 0, 0],
+                    flags: [mode, self.scale_filter.shader_id(), 0, 0],
                 };
                 upload_constants_buf(&self.cbuffer, ctx, &constants);
                 let srvs = [final_srv.cloned()];
@@ -666,8 +784,8 @@ impl Compositor {
             ctx.PSSetShaderResources(0, Some(&empty_srv));
             ctx.OMSetRenderTargets(None, None);
 
-            // Publish completed frame to keyed-mutex preview texture so UI never reads a partial Clear+Draw.
-            if preview.keyed_mutex.AcquireSync(0, 0).is_ok() {
+            // Publish completed frame to keyed-mutex preview texture only when visible in UI.
+            if publish_preview && preview.keyed_mutex.AcquireSync(0, 0).is_ok() {
                 ctx.CopyResource(&preview.texture, &target.texture);
                 ctx.Flush();
                 let _ = preview.keyed_mutex.ReleaseSync(0);
@@ -763,5 +881,25 @@ mod tests {
         comp.render_canvas(&gpu, CanvasKind::Horizontal, &[layer]);
         comp.trigger_fade_transition(&gpu, 250);
         comp.render_canvas(&gpu, CanvasKind::Vertical, &[]);
+    }
+
+    #[test]
+    fn compositor_downscales_with_bicubic_and_lanczos() {
+        let gpu = GpuContext::new(None).expect("create GpuContext");
+        let mut comp = Compositor::new(&gpu).expect("create Compositor");
+        // Create a 2560x1440 source texture to trigger downscale paths (> 1080p).
+        let src = CanvasTarget::new(gpu.device(), 2560, 1440).expect("create 1440p src");
+        let layer = DrawLayer {
+            transform: LayerTransform::full_canvas(CanvasKind::Horizontal),
+            solid_color: [0.0; 4],
+            texture: Some(&src.srv),
+            texture_size: [2560.0, 1440.0],
+            use_source_alpha: false,
+        };
+        for filter in ScaleFilter::ALL {
+            comp.set_scale_filter(filter);
+            comp.render_canvas(&gpu, CanvasKind::Horizontal, std::slice::from_ref(&layer));
+        }
+        gpu.flush();
     }
 }

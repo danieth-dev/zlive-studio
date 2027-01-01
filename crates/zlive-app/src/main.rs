@@ -1202,6 +1202,7 @@ impl ZLiveApp {
                             fps: self.config.stream_profile.fps,
                             game_mode: self.config.game_mode,
                             viewport_mode: self.config.viewport_mode,
+                            scale_filter: self.config.scale_filter,
                         });
                         self.config_dirty_since = Some(Instant::now());
                         self.ui_state.push_toast(
@@ -1311,6 +1312,7 @@ impl ZLiveApp {
                 fps: self.config.stream_profile.fps,
                 game_mode: self.config.game_mode,
                 viewport_mode: self.config.viewport_mode,
+                scale_filter: self.config.scale_filter,
             });
             self.sync_mcp_server();
             self.sync_mcp_state();
@@ -1785,6 +1787,7 @@ impl ZLiveApp {
                 fps: self.config.stream_profile.fps,
                 game_mode: self.config.game_mode,
                 viewport_mode: self.config.viewport_mode,
+                scale_filter: self.config.scale_filter,
             });
             self.config_dirty_since = Some(Instant::now());
             self.sync_mcp_state();

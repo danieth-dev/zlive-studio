@@ -9,7 +9,8 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R8_UNORM,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_SAMPLE_DESC,
 };
 
 use crate::compositor::compile_hlsl;
@@ -65,67 +66,124 @@ pub struct Nv12Surface {
     height: u32,
 }
 
+/// A VRAM-resident 10-bit `DXGI_FORMAT_P010` texture with Y (`R16_UNORM`) and UV (`R16G16_UNORM`)
+/// render target views for zero-copy 10-bit HEVC/AV1 NVENC CQP recording.
+pub struct P010Surface {
+    texture: ID3D11Texture2D,
+    rtv_y: ID3D11RenderTargetView,
+    rtv_uv: ID3D11RenderTargetView,
+    width: u32,
+    height: u32,
+}
+
+fn create_yuv420_surface(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    tex_fmt: DXGI_FORMAT,
+    y_fmt: DXGI_FORMAT,
+    uv_fmt: DXGI_FORMAT,
+) -> Result<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11RenderTargetView, u32, u32)> {
+    let w = (width & !1).max(2);
+    let h = (height & !1).max(2);
+
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: tex_fmt,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+
+    // SAFETY: Allocates D3D11.1 NV12/P010 texture and plane-specific RTVs in VRAM.
+    unsafe {
+        let mut tex: Option<ID3D11Texture2D> = None;
+        device
+            .CreateTexture2D(&desc, None, Some(&mut tex))
+            .with_context(|| format!("CreateTexture2D({tex_fmt:?} {w}x{h}) failed"))?;
+        let texture = tex.ok_or_else(|| anyhow!("null YUV420 texture"))?;
+
+        let mut y_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: y_fmt,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        y_desc.Anonymous.Texture2D.MipSlice = 0;
+        let mut rtv_y: Option<ID3D11RenderTargetView> = None;
+        device
+            .CreateRenderTargetView(&texture, Some(&y_desc), Some(&mut rtv_y))
+            .context("CreateRenderTargetView(Y plane) failed")?;
+        let rtv_y = rtv_y.ok_or_else(|| anyhow!("null Y RTV"))?;
+
+        let mut uv_desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: uv_fmt,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        uv_desc.Anonymous.Texture2D.MipSlice = 0;
+        let mut rtv_uv: Option<ID3D11RenderTargetView> = None;
+        device
+            .CreateRenderTargetView(&texture, Some(&uv_desc), Some(&mut rtv_uv))
+            .context("CreateRenderTargetView(UV plane) failed")?;
+        let rtv_uv = rtv_uv.ok_or_else(|| anyhow!("null UV RTV"))?;
+
+        Ok((texture, rtv_y, rtv_uv, w, h))
+    }
+}
+
 impl Nv12Surface {
     pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
-        let w = (width & !1).max(2);
-        let h = (height & !1).max(2);
+        let (texture, rtv_y, rtv_uv, width, height) = create_yuv420_surface(
+            device,
+            width,
+            height,
+            DXGI_FORMAT_NV12,
+            DXGI_FORMAT_R8_UNORM,
+            DXGI_FORMAT_R8G8_UNORM,
+        )?;
+        Ok(Self {
+            texture,
+            rtv_y,
+            rtv_uv,
+            width,
+            height,
+        })
+    }
 
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: 0,
-        };
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
 
-        // SAFETY: Allocates D3D11.1 NV12 texture and plane-specific RTVs in VRAM.
-        unsafe {
-            let mut tex: Option<ID3D11Texture2D> = None;
-            device
-                .CreateTexture2D(&desc, None, Some(&mut tex))
-                .with_context(|| format!("CreateTexture2D(NV12 {w}x{h}) failed"))?;
-            let texture = tex.ok_or_else(|| anyhow!("null NV12 texture"))?;
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
 
-            let mut y_desc = D3D11_RENDER_TARGET_VIEW_DESC {
-                Format: DXGI_FORMAT_R8_UNORM,
-                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            y_desc.Anonymous.Texture2D.MipSlice = 0;
-            let mut rtv_y: Option<ID3D11RenderTargetView> = None;
-            device
-                .CreateRenderTargetView(&texture, Some(&y_desc), Some(&mut rtv_y))
-                .context("CreateRenderTargetView(NV12 Y plane) failed")?;
-            let rtv_y = rtv_y.ok_or_else(|| anyhow!("null NV12 Y RTV"))?;
-
-            let mut uv_desc = D3D11_RENDER_TARGET_VIEW_DESC {
-                Format: DXGI_FORMAT_R8G8_UNORM,
-                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            };
-            uv_desc.Anonymous.Texture2D.MipSlice = 0;
-            let mut rtv_uv: Option<ID3D11RenderTargetView> = None;
-            device
-                .CreateRenderTargetView(&texture, Some(&uv_desc), Some(&mut rtv_uv))
-                .context("CreateRenderTargetView(NV12 UV plane) failed")?;
-            let rtv_uv = rtv_uv.ok_or_else(|| anyhow!("null NV12 UV RTV"))?;
-
-            Ok(Self {
-                texture,
-                rtv_y,
-                rtv_uv,
-                width: w,
-                height: h,
-            })
-        }
+impl P010Surface {
+    pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        let (texture, rtv_y, rtv_uv, width, height) = create_yuv420_surface(
+            device,
+            width,
+            height,
+            DXGI_FORMAT_P010,
+            DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_R16G16_UNORM,
+        )?;
+        Ok(Self {
+            texture,
+            rtv_y,
+            rtv_uv,
+            width,
+            height,
+        })
     }
 
     pub fn texture(&self) -> &ID3D11Texture2D {
@@ -207,8 +265,44 @@ impl Nv12Converter {
         src_bgra_srv: &ID3D11ShaderResourceView,
         dst: &Nv12Surface,
     ) {
+        self.convert_planes(
+            gpu,
+            src_bgra_srv,
+            &dst.rtv_y,
+            &dst.rtv_uv,
+            dst.width,
+            dst.height,
+        );
+    }
+
+    /// Converts `src_bgra_srv` into `dst` (10-bit P010 BT.709 Studio Range) strictly inside VRAM.
+    pub fn convert_p010(
+        &self,
+        gpu: &GpuContext,
+        src_bgra_srv: &ID3D11ShaderResourceView,
+        dst: &P010Surface,
+    ) {
+        self.convert_planes(
+            gpu,
+            src_bgra_srv,
+            &dst.rtv_y,
+            &dst.rtv_uv,
+            dst.width,
+            dst.height,
+        );
+    }
+
+    fn convert_planes(
+        &self,
+        gpu: &GpuContext,
+        src_bgra_srv: &ID3D11ShaderResourceView,
+        rtv_y: &ID3D11RenderTargetView,
+        rtv_uv: &ID3D11RenderTargetView,
+        width: u32,
+        height: u32,
+    ) {
         let ctx = gpu.context();
-        // SAFETY: Runs two fullscreen-triangle passes directly into the NV12 Y and UV RTVs.
+        // SAFETY: Runs two fullscreen-triangle passes directly into the Y and UV RTVs.
         unsafe {
             ctx.IASetInputLayout(None);
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -222,13 +316,13 @@ impl Nv12Converter {
             let vp_y = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
-                Width: dst.width as f32,
-                Height: dst.height as f32,
+                Width: width as f32,
+                Height: height as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
             ctx.RSSetViewports(Some(&[vp_y]));
-            ctx.OMSetRenderTargets(Some(&[Some(dst.rtv_y.clone())]), None);
+            ctx.OMSetRenderTargets(Some(&[Some(rtv_y.clone())]), None);
             ctx.PSSetShader(&self.ps_y, None);
             ctx.Draw(3, 0);
 
@@ -236,13 +330,13 @@ impl Nv12Converter {
             let vp_uv = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
-                Width: (dst.width / 2) as f32,
-                Height: (dst.height / 2) as f32,
+                Width: (width / 2) as f32,
+                Height: (height / 2) as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
             ctx.RSSetViewports(Some(&[vp_uv]));
-            ctx.OMSetRenderTargets(Some(&[Some(dst.rtv_uv.clone())]), None);
+            ctx.OMSetRenderTargets(Some(&[Some(rtv_uv.clone())]), None);
             ctx.PSSetShader(&self.ps_uv, None);
             ctx.Draw(3, 0);
 
@@ -269,5 +363,17 @@ mod tests {
         comp.render_canvas(&gpu, CanvasKind::Horizontal, &[]);
         conv.convert(&gpu, comp.horizontal_srv(), &nv12);
         assert_eq!(nv12.dimensions(), (1920, 1080));
+    }
+
+    #[test]
+    fn gpu_converts_compositor_bgra_to_p010_zero_copy() {
+        let gpu = GpuContext::new(None).expect("create GpuContext");
+        let mut comp = Compositor::new(&gpu).expect("create Compositor");
+        let conv = Nv12Converter::new(&gpu).expect("create Nv12Converter");
+        let p010 = P010Surface::new(gpu.device(), 1920, 1080).expect("create P010 surface");
+
+        comp.render_canvas(&gpu, CanvasKind::Horizontal, &[]);
+        conv.convert_p010(&gpu, comp.horizontal_srv(), &p010);
+        assert_eq!(p010.dimensions(), (1920, 1080));
     }
 }

@@ -525,9 +525,15 @@ impl StudioUiState {
                             }
                         });
                     });
+                    let is_srt = dest
+                        .server_url
+                        .trim()
+                        .to_ascii_lowercase()
+                        .starts_with("srt://");
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut dest.server_url)
+                                .hint_text("rtmp://..., rtmps://... o srt://host:9000?latency=120")
                                 .desired_width(f32::INFINITY),
                         )
                         .changed()
@@ -538,7 +544,11 @@ impl StudioUiState {
 
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label("Clave de emisión (Stream Key):");
+                        ui.label(if is_srt {
+                            "Stream ID (SRT) / Clave:"
+                        } else {
+                            "Clave de emisión (Stream Key):"
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .small_button(if self.dest_show_key {
@@ -710,8 +720,7 @@ impl StudioUiState {
             let _ = std::thread::Builder::new()
                 .name("zlive-rtmp-probe".to_string())
                 .spawn(move || {
-                    let res = ParsedRtmpUrl::parse_destination(&dest_clone)
-                        .and_then(|url| RtmpClient::test_connection(&url, &meta))
+                    let res = zlive_stream::test_destination_connection(&dest_clone, &meta)
                         .map_err(|e| e.to_string());
                     let _ = tx.send(res);
                 });

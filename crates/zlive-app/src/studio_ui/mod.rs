@@ -28,7 +28,7 @@ use zlive_core::{
 };
 use zlive_encode::{RecordingStats, ReplayBufferStats};
 use zlive_stream::{
-    DestinationConnectionState, ParsedRtmpUrl, PublishMetadata, RtmpClient, StreamStats,
+    DestinationConnectionState, PublishMetadata, StreamStats,
 };
 
 use crate::canvas_view::CanvasInteractionState;

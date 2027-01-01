@@ -1,6 +1,40 @@
 use super::widgets::*;
 use super::*;
 
+fn settings_segment<T: PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    target: T,
+    label: &str,
+) -> egui::Response {
+    let active = *value == target;
+    let btn = egui::Button::new(if active {
+        theme::semibold(label, 11.5, theme::TEXT_PRIMARY)
+    } else {
+        RichText::new(label).size(11.5).color(theme::TEXT_SECONDARY)
+    })
+    .fill(if active {
+        theme::BG_SEGMENT_ACTIVE
+    } else {
+        theme::BG_CARD
+    })
+    .stroke(Stroke::new(
+        1.0,
+        if active {
+            theme::ACCENT
+        } else {
+            theme::BORDER_SUBTLE
+        },
+    ))
+    .corner_radius(CornerRadius::same(5))
+    .min_size(vec2(0.0, 24.0));
+    let resp = ui.add(btn);
+    if resp.clicked() {
+        *value = target;
+    }
+    resp
+}
+
 impl StudioUiState {
     pub(super) fn draw_settings_modal(
         &mut self,
@@ -115,18 +149,19 @@ impl StudioUiState {
                                     13.5,
                                     theme::TEXT_PRIMARY,
                                 ));
-                                ui.add_space(4.0);
+                                ui.add_space(3.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 7))
+                                    .inner_margin(Margin::symmetric(12, 6))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             ui.label(theme::semibold(
-                                                "GPU activa",
-                                                11.5,
-                                                theme::TEXT_SECONDARY,
+                                                &telemetry.gpu_name,
+                                                12.5,
+                                                theme::TEXT_PRIMARY,
                                             ));
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -139,12 +174,6 @@ impl StudioUiState {
                                                 },
                                             );
                                         });
-                                        ui.add_space(4.0);
-                                        ui.label(theme::semibold(
-                                            &telemetry.gpu_name,
-                                            13.0,
-                                            theme::TEXT_PRIMARY,
-                                        ));
                                         ui.label(theme::mono(
                                             format!(
                                                 "{} MB VRAM · {:.0} fps · {:.2} ms/frame",
@@ -155,33 +184,134 @@ impl StudioUiState {
                                             10.5,
                                             theme::TEXT_MUTED,
                                         ));
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(theme::semibold(
+                                                "Escalado de fuentes",
+                                                11.0,
+                                                theme::TEXT_SECONDARY,
+                                            ))
+                                            .on_hover_text(
+                                                "Filtro HLSL usado al reducir fuentes 1440p/4K hacia el lienzo 1080p.",
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    egui::ComboBox::from_id_salt(
+                                                        "settings_scale_filter",
+                                                    )
+                                                    .width(196.0)
+                                                    .selected_text(config.scale_filter.label())
+                                                    .show_ui(ui, |ui| {
+                                                        for filter in zlive_core::ScaleFilter::ALL {
+                                                            if ui
+                                                                .selectable_value(
+                                                                    &mut config.scale_filter,
+                                                                    filter,
+                                                                    filter.label(),
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                signals.config_dirty = true;
+                                                            }
+                                                        }
+                                                    });
+                                                },
+                                            );
+                                        });
                                     });
 
-                                ui.add_space(5.0);
+                                ui.add_space(2.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 7))
+                                    .inner_margin(Margin::symmetric(12, 4))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.label(theme::semibold(
                                             "Rendimiento e Integración",
                                             11.5,
                                             theme::TEXT_SECONDARY,
                                         ));
                                         ui.add_space(4.0);
-                                        if ui
-                                            .checkbox(
-                                                &mut config.game_mode,
-                                                "Modo Juego (pausa vista previa; grabación/directo a FPS nativos)",
-                                            )
-                                            .on_hover_text(
-                                                "Oculta la vista previa del lienzo y limita la interfaz (~8 Hz) para ahorrar GPU mientras juegas o haces directo.",
-                                            )
-                                            .changed()
-                                        {
-                                            signals.config_dirty = true;
-                                        }
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .checkbox(&mut config.game_mode, "Modo Juego")
+                                                .on_hover_text(
+                                                    "Oculta la vista previa del lienzo y limita la interfaz (~8 Hz) para ahorrar GPU mientras juegas o haces directo; grabación y directo siguen a FPS nativos.",
+                                                )
+                                                .changed()
+                                            {
+                                                signals.config_dirty = true;
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add_enabled_ui(!config.game_mode, |ui| {
+                                                        egui::ComboBox::from_id_salt(
+                                                            "settings_preview_refresh",
+                                                        )
+                                                        .width(164.0)
+                                                        .selected_text(
+                                                            config.preview_refresh.label(),
+                                                        )
+                                                        .show_ui(ui, |ui| {
+                                                            for mode in
+                                                                zlive_core::PreviewRefreshMode::ALL
+                                                            {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut config.preview_refresh,
+                                                                        mode,
+                                                                        mode.label(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    signals.config_dirty = true;
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                    ui.label(theme::semibold(
+                                                        "Vista previa",
+                                                        11.0,
+                                                        theme::TEXT_SECONDARY,
+                                                    ))
+                                                    .on_hover_text(
+                                                        "Frecuencia de refresco de la interfaz y vista previa. En Automático baja a 25 Hz cuando la ventana no tiene foco. El directo y la grabación siempre van a FPS nativos.",
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(3.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .checkbox(
+                                                    &mut config.minimize_to_tray,
+                                                    "Minimizar a la bandeja",
+                                                )
+                                                .on_hover_text(
+                                                    "Oculta la ventana de la barra de tareas al minimizarla; puedes restaurarla desde el icono de la bandeja.",
+                                                )
+                                                .changed()
+                                            {
+                                                signals.config_dirty = true;
+                                            }
+                                            ui.add_space(12.0);
+                                            if ui
+                                                .checkbox(
+                                                    &mut config.close_to_tray_when_active,
+                                                    "Ocultar al cerrar si hay salidas activas",
+                                                )
+                                                .on_hover_text(
+                                                    "Evita cortes accidentales al pulsar la X: oculta la ventana en la bandeja mientras sigas en directo, grabando o con el Replay Buffer activo.",
+                                                )
+                                                .changed()
+                                            {
+                                                signals.config_dirty = true;
+                                            }
+                                        });
                                         ui.add_space(3.0);
                                         ui.horizontal(|ui| {
                                             if ui
@@ -248,13 +378,14 @@ impl StudioUiState {
                                         });
                                     });
 
-                                ui.add_space(5.0);
+                                ui.add_space(2.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 7))
+                                    .inner_margin(Margin::symmetric(12, 4))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             ui.label(theme::semibold(
                                                 "Diagnóstico y registro",
@@ -295,26 +426,31 @@ impl StudioUiState {
                                         );
                                     });
 
-                                ui.add_space(5.0);
+                                ui.add_space(3.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 7))
+                                    .inner_margin(Margin::symmetric(12, 5))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
+                                            let text_w = (ui.available_width() - 196.0).max(160.0);
+                                            ui.allocate_ui(vec2(text_w, 0.0), |ui| {
                                                 ui.label(theme::semibold(
                                                     "Apoyar el proyecto",
                                                     11.5,
                                                     theme::TEXT_SECONDARY,
                                                 ));
-                                                ui.label(
-                                                    RichText::new(
-                                                        "Si no puedes donar, puedes apoyarme siguiéndome :D",
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(
+                                                            "Si no puedes donar, apóyame siguiéndome :D",
+                                                        )
+                                                        .size(10.5)
+                                                        .color(theme::TEXT_MUTED),
                                                     )
-                                                    .size(11.0)
-                                                    .color(theme::TEXT_MUTED),
+                                                    .wrap(),
                                                 );
                                             });
                                             ui.with_layout(
@@ -360,13 +496,14 @@ impl StudioUiState {
                                     13.5,
                                     theme::TEXT_PRIMARY,
                                 ));
-                                ui.add_space(4.0);
+                                ui.add_space(3.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 7))
+                                    .inner_margin(Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.label(theme::semibold(
                                             "Dispositivo de micrófono",
                                             11.5,
@@ -439,97 +576,6 @@ impl StudioUiState {
                                         }
                                     });
 
-                                ui.add_space(5.0);
-                                egui::Frame::new()
-                                    .fill(theme::BG_ELEVATED)
-                                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                                    .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 7))
-                                    .show(ui, |ui| {
-                                        ui.label(theme::semibold(
-                                            "Rendimiento e Integración",
-                                            11.5,
-                                            theme::TEXT_SECONDARY,
-                                        ));
-                                        ui.add_space(4.0);
-                                        if ui
-                                            .checkbox(
-                                                &mut config.game_mode,
-                                                "Modo Juego (pausa vista previa; grabación/directo a FPS nativos)",
-                                            )
-                                            .on_hover_text(
-                                                "Oculta la vista previa del lienzo y limita la interfaz (~8 Hz) para ahorrar GPU mientras juegas o haces directo.",
-                                            )
-                                            .changed()
-                                        {
-                                            signals.config_dirty = true;
-                                        }
-                                        ui.add_space(3.0);
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .checkbox(
-                                                    &mut config.obs_ws_enabled,
-                                                    "Puente OBS WebSocket (Streamer.bot)",
-                                                )
-                                                .on_hover_text(
-                                                    "Servidor obs-websocket v5 local en 127.0.0.1 para conectar Streamer.bot (escenas, capas, audio y clips).",
-                                                )
-                                                .changed()
-                                            {
-                                                signals.config_dirty = true;
-                                            }
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.label(theme::mono(
-                                                        format!(
-                                                            "ws://127.0.0.1:{}",
-                                                            config.obs_ws_port
-                                                        ),
-                                                        10.0,
-                                                        if config.obs_ws_enabled {
-                                                            theme::OK_GREEN
-                                                        } else {
-                                                            theme::TEXT_MUTED
-                                                        },
-                                                    ));
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(3.0);
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .checkbox(
-                                                    &mut config.mcp_enabled,
-                                                    "Servidor MCP local",
-                                                )
-                                                .on_hover_text(
-                                                    "Expone FPS, escenas, audio y clips solo en 127.0.0.1. Nunca expone stream_key ni inicia directos.",
-                                                )
-                                                .changed()
-                                            {
-                                                signals.config_dirty = true;
-                                            }
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.label(theme::mono(
-                                                        format!(
-                                                            "http://127.0.0.1:{}/mcp",
-                                                            config.mcp_port
-                                                        ),
-                                                        10.0,
-                                                        if config.mcp_enabled {
-                                                            theme::OK_GREEN
-                                                        } else {
-                                                            theme::TEXT_MUTED
-                                                        },
-                                                    ));
-                                                },
-                                            );
-                                        });
-                                    });
-
                                 ui.add_space(8.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
@@ -537,6 +583,7 @@ impl StudioUiState {
                                     .corner_radius(CornerRadius::same(7))
                                     .inner_margin(Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.label(theme::semibold(
                                             "Bitrate de audio AAC (directo)",
                                             11.5,
@@ -544,16 +591,15 @@ impl StudioUiState {
                                         ));
                                         ui.add_space(6.0);
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
                                             for kbps in [128u32, 160, 192] {
-                                                changed |= ui
-                                                    .selectable_value(
-                                                        &mut config
-                                                            .stream_profile
-                                                            .audio_bitrate_kbps,
-                                                        kbps,
-                                                        format!("{kbps} kbps"),
-                                                    )
-                                                    .changed();
+                                                changed |= settings_segment(
+                                                    ui,
+                                                    &mut config.stream_profile.audio_bitrate_kbps,
+                                                    kbps,
+                                                    &format!("{kbps} kbps"),
+                                                )
+                                                .changed();
                                             }
                                         });
                                         ui.add_space(4.0);
@@ -572,13 +618,14 @@ impl StudioUiState {
                                     13.5,
                                     theme::TEXT_PRIMARY,
                                 ));
-                                ui.add_space(4.0);
+                                ui.add_space(3.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 7))
+                                    .inner_margin(Margin::symmetric(12, 6))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.label(theme::semibold(
                                             "Códec de vídeo",
                                             11.5,
@@ -586,25 +633,48 @@ impl StudioUiState {
                                         ));
                                         ui.add_space(2.0);
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            changed |= settings_segment(
+                                                ui,
+                                                &mut config.stream_profile.codec,
+                                                VideoCodec::H264,
+                                                VideoCodec::H264.label(),
+                                            )
+                                            .changed();
+                                            changed |= settings_segment(
+                                                ui,
+                                                &mut config.stream_profile.codec,
+                                                VideoCodec::Hevc,
+                                                VideoCodec::Hevc.label(),
+                                            )
+                                            .changed();
+                                            let av1_label = if telemetry.av1_supported {
+                                                VideoCodec::Av1.label()
+                                            } else {
+                                                "AV1 (RTX 40+)"
+                                            };
                                             changed |= ui
-                                                .selectable_value(
-                                                    &mut config.stream_profile.codec,
-                                                    VideoCodec::H264,
-                                                    VideoCodec::H264.label(),
+                                                .add_enabled_ui(telemetry.av1_supported, |ui| {
+                                                    settings_segment(
+                                                        ui,
+                                                        &mut config.stream_profile.codec,
+                                                        VideoCodec::Av1,
+                                                        av1_label,
+                                                    )
+                                                })
+                                                .inner
+                                                .on_disabled_hover_text(
+                                                    "Tu GPU actual no incluye NVENC AV1 (requiere RTX 40+).",
                                                 )
-                                                .changed();
-                                            changed |= ui
-                                                .selectable_value(
-                                                    &mut config.stream_profile.codec,
-                                                    VideoCodec::Hevc,
-                                                    VideoCodec::Hevc.label(),
+                                                .on_hover_text(
+                                                    "Enhanced RTMP (av01) para YouTube: máxima calidad por bitrate.",
                                                 )
                                                 .changed();
                                         });
                                         ui.add_space(3.0);
                                         ui.label(
                                             RichText::new(
-                                                "H.264: compatibilidad universal (Twitch/Kick/TikTok) · HEVC: Enhanced RTMP (YouTube)",
+                                                "H.264: Twitch/Kick/TikTok · HEVC / AV1: Enhanced RTMP (YouTube)",
                                             )
                                             .size(10.5)
                                             .color(theme::TEXT_MUTED),
@@ -618,6 +688,7 @@ impl StudioUiState {
                                     .corner_radius(CornerRadius::same(7))
                                     .inner_margin(Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.label(theme::semibold(
                                             "Tasas de bits y sincronía",
                                             11.5,
@@ -649,41 +720,52 @@ impl StudioUiState {
                                         .changed();
                                         ui.add_space(6.0);
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
                                             ui.label("FPS:");
-                                            changed |= ui
-                                                .selectable_value(
-                                                    &mut config.stream_profile.fps,
-                                                    60,
-                                                    "60 fps",
-                                                )
-                                                .changed();
-                                            changed |= ui
-                                                .selectable_value(
-                                                    &mut config.stream_profile.fps,
-                                                    30,
-                                                    "30 fps",
-                                                )
-                                                .changed();
-                                            ui.add_space(16.0);
+                                            changed |= settings_segment(
+                                                ui,
+                                                &mut config.stream_profile.fps,
+                                                60,
+                                                "60 fps",
+                                            )
+                                            .changed();
+                                            changed |= settings_segment(
+                                                ui,
+                                                &mut config.stream_profile.fps,
+                                                30,
+                                                "30 fps",
+                                            )
+                                            .changed();
+                                            ui.add_space(12.0);
                                             ui.label("Keyframe:");
-                                            changed |= ui
-                                                .selectable_value(
-                                                    &mut config
-                                                        .stream_profile
-                                                        .keyframe_interval_secs,
-                                                    2,
-                                                    "2 s",
+                                            changed |= settings_segment(
+                                                ui,
+                                                &mut config.stream_profile.keyframe_interval_secs,
+                                                2,
+                                                "2 s",
+                                            )
+                                            .changed();
+                                            changed |= settings_segment(
+                                                ui,
+                                                &mut config.stream_profile.keyframe_interval_secs,
+                                                1,
+                                                "1 s",
+                                            )
+                                            .changed();
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.label("Calidad NVENC:");
+                                            for q in zlive_core::EncoderQualityPreset::ALL {
+                                                changed |= settings_segment(
+                                                    ui,
+                                                    &mut config.stream_profile.quality_preset,
+                                                    q,
+                                                    q.label(),
                                                 )
                                                 .changed();
-                                            changed |= ui
-                                                .selectable_value(
-                                                    &mut config
-                                                        .stream_profile
-                                                        .keyframe_interval_secs,
-                                                    1,
-                                                    "1 s",
-                                                )
-                                                .changed();
+                                            }
                                         });
                                     });
                             }
@@ -698,14 +780,15 @@ impl StudioUiState {
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 6))
+                                    .inner_margin(Margin::symmetric(12, 4))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.label(theme::semibold(
                                             "Modo de codificación",
                                             11.5,
                                             theme::TEXT_SECONDARY,
                                         ));
-                                        ui.add_space(3.0);
+                                        ui.add_space(1.0);
                                         changed |= ui
                                             .radio_value(
                                                 &mut config.record_profile.mode,
@@ -723,23 +806,58 @@ impl StudioUiState {
 
                                         if config.record_profile.mode == RecordMode::IndependentCqp
                                         {
-                                            ui.add_space(4.0);
+                                            ui.add_space(2.0);
                                             ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
                                                 ui.label("Códec:");
+                                                changed |= settings_segment(
+                                                    ui,
+                                                    &mut config.record_profile.codec,
+                                                    VideoCodec::Hevc,
+                                                    "HEVC (Recomendado)",
+                                                )
+                                                .changed();
+                                                let av1_rec_label = if telemetry.av1_supported {
+                                                    "AV1"
+                                                } else {
+                                                    "AV1 (RTX 40+)"
+                                                };
                                                 changed |= ui
-                                                    .selectable_value(
-                                                        &mut config.record_profile.codec,
-                                                        VideoCodec::Hevc,
-                                                        "HEVC (Recomendado)",
+                                                    .add_enabled_ui(telemetry.av1_supported, |ui| {
+                                                        settings_segment(
+                                                            ui,
+                                                            &mut config.record_profile.codec,
+                                                            VideoCodec::Av1,
+                                                            av1_rec_label,
+                                                        )
+                                                    })
+                                                    .inner
+                                                    .on_disabled_hover_text(
+                                                        "Tu GPU actual no incluye NVENC AV1 (requiere RTX 40+).",
+                                                    )
+                                                    .on_hover_text(
+                                                        "Grabación fMP4 en AV1 (av01): menor peso con máxima calidad.",
                                                     )
                                                     .changed();
-                                                changed |= ui
-                                                    .selectable_value(
-                                                        &mut config.record_profile.codec,
-                                                        VideoCodec::H264,
-                                                        "H.264",
-                                                    )
-                                                    .changed();
+                                                changed |= settings_segment(
+                                                    ui,
+                                                    &mut config.record_profile.codec,
+                                                    VideoCodec::H264,
+                                                    "H.264",
+                                                )
+                                                .changed();
+                                                if config.record_profile.codec != VideoCodec::H264 {
+                                                    ui.add_space(4.0);
+                                                    changed |= ui
+                                                        .checkbox(
+                                                            &mut config.record_profile.ten_bit,
+                                                            "10-bit",
+                                                        )
+                                                        .on_hover_text(
+                                                            "Graba en P010 10-bit HEVC/AV1 para eliminar banding en escenas oscuras.",
+                                                        )
+                                                        .changed();
+                                                }
                                             });
                                             changed |= with_crimson_slider(ui, 190.0, |ui| {
                                                 ui.add(
@@ -751,9 +869,25 @@ impl StudioUiState {
                                                 )
                                             })
                                             .changed();
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.label("Calidad NVENC:");
+                                                for q in zlive_core::EncoderQualityPreset::ALL {
+                                                    changed |= settings_segment(
+                                                        ui,
+                                                        &mut config
+                                                            .record_profile
+                                                            .quality_preset,
+                                                        q,
+                                                        q.label(),
+                                                    )
+                                                    .changed();
+                                                }
+                                            });
                                         }
                                         ui.add_space(2.0);
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
                                             ui.label("Lienzo:");
                                             if config.viewport_mode == ViewportMode::Dual {
                                                 for mode in [
@@ -761,13 +895,13 @@ impl StudioUiState {
                                                     RecordCanvasMode::Vertical,
                                                     RecordCanvasMode::Both,
                                                 ] {
-                                                    changed |= ui
-                                                        .selectable_value(
-                                                            &mut config.record_profile.canvas_mode,
-                                                            mode,
-                                                            mode.label(),
-                                                        )
-                                                        .changed();
+                                                    changed |= settings_segment(
+                                                        ui,
+                                                        &mut config.record_profile.canvas_mode,
+                                                        mode,
+                                                        mode.label(),
+                                                    )
+                                                    .changed();
                                                 }
                                             } else {
                                                 let fixed_label = match config.viewport_mode {
@@ -793,20 +927,21 @@ impl StudioUiState {
                                         });
                                     });
 
-                                ui.add_space(4.0);
+                                ui.add_space(2.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 6))
+                                    .inner_margin(Margin::symmetric(12, 4))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         changed |= ui
                                             .checkbox(
                                                 &mut config.record_profile.multi_track_audio,
                                                 "4 pistas de audio separadas (Master / Juego / Mic / Apps)",
                                             )
                                             .changed();
-                                        ui.add_space(2.0);
+                                        ui.add_space(1.0);
                                         ui.horizontal(|ui| {
                                             ui.label("Carpeta:");
                                             changed |= ui
@@ -842,13 +977,14 @@ impl StudioUiState {
                                         });
                                     });
 
-                                ui.add_space(4.0);
+                                ui.add_space(2.0);
                                 egui::Frame::new()
                                     .fill(theme::BG_ELEVATED)
                                     .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
                                     .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(12, 6))
+                                    .inner_margin(Margin::symmetric(12, 4))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             ui.label(theme::semibold(
                                                 "Replay Buffer (Clips en RAM)",
@@ -863,19 +999,18 @@ impl StudioUiState {
                                                 theme::TEXT_MUTED,
                                             ));
                                         });
-                                        ui.add_space(3.0);
+                                        ui.add_space(1.0);
                                         ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
                                             ui.label("Duración:");
                                             for secs in [15u32, 30, 60, 90, 120] {
-                                                changed |= ui
-                                                    .selectable_value(
-                                                        &mut config
-                                                            .record_profile
-                                                            .replay_buffer_secs,
-                                                        secs,
-                                                        format!("{secs} s"),
-                                                    )
-                                                    .changed();
+                                                changed |= settings_segment(
+                                                    ui,
+                                                    &mut config.record_profile.replay_buffer_secs,
+                                                    secs,
+                                                    &format!("{secs} s"),
+                                                )
+                                                .changed();
                                             }
                                         });
                                         ui.add_space(3.0);
@@ -937,6 +1072,7 @@ impl StudioUiState {
                                     .corner_radius(CornerRadius::same(7))
                                     .inner_margin(Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
                                         if ui
                                             .checkbox(
                                                 &mut config.hotkeys.enabled,
@@ -1082,7 +1218,10 @@ impl StudioUiState {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(theme::mono(
-                        format!("ZLive Studio v{}", env!("CARGO_PKG_VERSION")),
+                        format!(
+                            "ZLive Studio v{} · Cambios guardados automáticamente",
+                            env!("CARGO_PKG_VERSION")
+                        ),
                         10.5,
                         theme::TEXT_MUTED,
                     ));

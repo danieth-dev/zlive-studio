@@ -45,6 +45,78 @@ pub enum ViewportMode {
     VerticalOnly,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScaleFilter {
+    /// Uses Catmull-Rom 9-tap Bicubic when downscaling (>4%), fast Bilinear otherwise.
+    #[default]
+    AutoBicubic,
+    /// Fast 1-tap hardware bilinear filtering.
+    Bilinear,
+    /// Sharp 16-tap Lanczos2 when downscaling (>4%), Bilinear otherwise.
+    Lanczos,
+}
+
+impl ScaleFilter {
+    pub const ALL: [Self; 3] = [Self::AutoBicubic, Self::Bilinear, Self::Lanczos];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AutoBicubic => "Bicúbico auto (1440p/4K)",
+            Self::Bilinear => "Bilineal rápido",
+            Self::Lanczos => "Lanczos (máx. nitidez)",
+        }
+    }
+
+    pub const fn shader_id(self) -> u32 {
+        match self {
+            Self::Bilinear => 0,
+            Self::AutoBicubic => 1,
+            Self::Lanczos => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PreviewRefreshMode {
+    /// 60 Hz when focused, ~25 Hz when unfocused (e.g. gaming on another monitor).
+    #[default]
+    Adaptive,
+    /// Constant 60 Hz while visible.
+    Full60,
+    /// Constant 30 Hz while visible (engine continues at full native FPS).
+    Eco30,
+}
+
+impl PreviewRefreshMode {
+    pub const ALL: [Self; 3] = [Self::Adaptive, Self::Full60, Self::Eco30];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Adaptive => "Automático (60/25 Hz)",
+            Self::Full60 => "Fluido (60 Hz)",
+            Self::Eco30 => "Ahorro (30 Hz)",
+        }
+    }
+
+    pub const fn ui_interval_ms(self, game_mode: bool, window_focused: bool) -> u64 {
+        if game_mode {
+            125 // ~8 Hz while Game Mode hides preview
+        } else {
+            match self {
+                Self::Adaptive => {
+                    if window_focused {
+                        16
+                    } else {
+                        40
+                    }
+                }
+                Self::Full60 => 16,
+                Self::Eco30 => 33,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransitionKind {
     Fade,
@@ -1077,7 +1149,7 @@ impl PlatformKind {
             Self::Kick => "Kick",
             Self::TikTok => "TikTok",
             Self::Instagram => "Instagram",
-            Self::Custom => "RTMP Personalizado",
+            Self::Custom => "RTMP / SRT Personalizado",
         }
     }
 
@@ -1142,6 +1214,7 @@ pub struct WindowState {
 pub enum VideoCodec {
     H264,
     Hevc,
+    Av1,
 }
 
 impl VideoCodec {
@@ -1149,6 +1222,35 @@ impl VideoCodec {
         match self {
             Self::H264 => "H.264 (NVENC)",
             Self::Hevc => "HEVC / H.265 (NVENC)",
+            Self::Av1 => "AV1 (NVENC)",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum EncoderQualityPreset {
+    /// Preset P5 + Quarter-Resolution Two-Pass (0% CUDA).
+    #[default]
+    Balanced,
+    /// Preset P6 + Full-Resolution Two-Pass (maximum visual quality, 0% CUDA).
+    MaxQuality,
+}
+
+impl EncoderQualityPreset {
+    pub const ALL: [Self; 2] = [Self::Balanced, Self::MaxQuality];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Equilibrado (P5)",
+            Self::MaxQuality => "Máxima calidad (P6 2-Pass)",
         }
     }
 }
@@ -1171,6 +1273,10 @@ pub struct StreamEncoderConfig {
     pub audio_bitrate_kbps: u32,
     pub fps: u32,
     pub keyframe_interval_secs: u32,
+    #[serde(default)]
+    pub quality_preset: EncoderQualityPreset,
+    #[serde(default)]
+    pub ten_bit: bool,
 }
 
 impl Default for StreamEncoderConfig {
@@ -1182,6 +1288,8 @@ impl Default for StreamEncoderConfig {
             audio_bitrate_kbps: default_audio_bitrate_kbps(),
             fps: 60,
             keyframe_interval_secs: 2,
+            quality_preset: EncoderQualityPreset::Balanced,
+            ten_bit: false,
         }
     }
 }
@@ -1271,6 +1379,10 @@ pub struct RecordEncoderConfig {
     /// Automatically start the Replay Buffer whenever a live stream starts.
     #[serde(default)]
     pub replay_auto_on_stream: bool,
+    #[serde(default)]
+    pub quality_preset: EncoderQualityPreset,
+    #[serde(default)]
+    pub ten_bit: bool,
 }
 
 impl Default for RecordEncoderConfig {
@@ -1288,6 +1400,8 @@ impl Default for RecordEncoderConfig {
             multi_track_audio: true,
             replay_buffer_secs: default_replay_buffer_secs(),
             replay_auto_on_stream: false,
+            quality_preset: EncoderQualityPreset::Balanced,
+            ten_bit: false,
         }
     }
 }
@@ -1540,6 +1654,14 @@ pub struct StudioConfig {
     pub obs_ws_port: u16,
     #[serde(default)]
     pub tts: TtsConfig,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray_when_active: bool,
+    #[serde(default)]
+    pub preview_refresh: PreviewRefreshMode,
+    #[serde(default)]
+    pub scale_filter: ScaleFilter,
 }
 
 impl StudioConfig {
@@ -1671,6 +1793,10 @@ impl StudioConfig {
             obs_ws_enabled: true,
             obs_ws_port: DEFAULT_OBS_WS_PORT,
             tts: TtsConfig::default(),
+            minimize_to_tray: false,
+            close_to_tray_when_active: true,
+            preview_refresh: PreviewRefreshMode::Adaptive,
+            scale_filter: ScaleFilter::AutoBicubic,
         }
     }
 
@@ -1816,5 +1942,35 @@ mod tests {
             RecordCanvasMode::Vertical.resolve_replay(ViewportMode::Dual),
             CanvasKind::Vertical
         );
+    }
+
+    #[test]
+    fn preview_refresh_mode_intervals_and_default() {
+        assert_eq!(PreviewRefreshMode::default(), PreviewRefreshMode::Adaptive);
+        assert_eq!(PreviewRefreshMode::Adaptive.ui_interval_ms(false, true), 16);
+        assert_eq!(PreviewRefreshMode::Adaptive.ui_interval_ms(false, false), 40);
+        assert_eq!(PreviewRefreshMode::Full60.ui_interval_ms(false, false), 16);
+        assert_eq!(PreviewRefreshMode::Eco30.ui_interval_ms(false, true), 33);
+        assert_eq!(PreviewRefreshMode::Full60.ui_interval_ms(true, true), 125);
+
+        let cfg = StudioConfig::default_studio(r"\\.\DISPLAY1", "Monitor 1 (1920x1080)");
+        let mut val = serde_json::to_value(&cfg).unwrap();
+        val.as_object_mut().unwrap().remove("preview_refresh");
+        let parsed: StudioConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed.preview_refresh, PreviewRefreshMode::Adaptive);
+    }
+
+    #[test]
+    fn scale_filter_defaults_and_shader_ids() {
+        assert_eq!(ScaleFilter::default(), ScaleFilter::AutoBicubic);
+        assert_eq!(ScaleFilter::Bilinear.shader_id(), 0);
+        assert_eq!(ScaleFilter::AutoBicubic.shader_id(), 1);
+        assert_eq!(ScaleFilter::Lanczos.shader_id(), 2);
+
+        let cfg = StudioConfig::default_studio(r"\\.\DISPLAY1", "Monitor 1 (1920x1080)");
+        let mut val = serde_json::to_value(&cfg).unwrap();
+        val.as_object_mut().unwrap().remove("scale_filter");
+        let parsed: StudioConfig = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed.scale_filter, ScaleFilter::AutoBicubic);
     }
 }

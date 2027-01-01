@@ -14,7 +14,7 @@ use zlive_encode::{
     VideoEncoderConfig, next_recording_path,
 };
 use zlive_gpu::GpuContext;
-use zlive_stream::{CanvasStreamSpec, MultistreamManager, ParsedRtmpUrl, StreamStartConfig};
+use zlive_stream::{CanvasStreamSpec, MultistreamManager, StreamStartConfig, StreamTargetUrl};
 
 pub(crate) enum ReplayVideoSource {
     Dedicated(HardwareVideoEncoder),
@@ -113,8 +113,12 @@ impl ActiveRecording {
         for t in &self.tracks {
             let s = t.writer.stats();
             combined.active |= s.active;
+            if combined.path.is_none() {
+                combined.path = s.path;
+            }
             combined.elapsed_secs = combined.elapsed_secs.max(s.elapsed_secs);
             combined.bytes_written = combined.bytes_written.saturating_add(s.bytes_written);
+            combined.video_frames = combined.video_frames.max(s.video_frames);
             if combined.last_error.is_none() {
                 combined.last_error = s.last_error;
             }
@@ -137,6 +141,7 @@ pub(crate) struct ActiveStreaming {
     pub(crate) fps: u32,
     pub(crate) keyframe_secs: u32,
     pub(crate) requested_codec: VideoCodec,
+    pub(crate) quality_preset: zlive_core::EncoderQualityPreset,
     pub(crate) h_bitrate: u32,
     pub(crate) v_bitrate: u32,
     pub(crate) pts_clock: WallClockPts,
@@ -211,6 +216,7 @@ fn create_stream_canvas_encoder(
     keyframe_secs: u32,
     requested_codec: VideoCodec,
     bitrate_kbps: u32,
+    quality_preset: zlive_core::EncoderQualityPreset,
 ) -> anyhow::Result<(StreamEncoderSlot, CanvasStreamSpec)> {
     let (width, height) = canvas.dimensions();
     let enc_cfg = VideoEncoderConfig {
@@ -220,12 +226,11 @@ fn create_stream_canvas_encoder(
         keyframe_interval_secs: keyframe_secs,
         codec: requested_codec,
         rate_control: RateControlMode::Cbr { bitrate_kbps },
+        quality_preset,
+        ten_bit: false,
     };
     let encoder = HardwareVideoEncoder::new(gpu, &enc_cfg)?;
-    let actual_codec = match &encoder {
-        HardwareVideoEncoder::Nvenc(_) => requested_codec,
-        HardwareVideoEncoder::MediaFoundation(_) => VideoCodec::H264,
-    };
+    let actual_codec = encoder.actual_codec();
     let seq = encoder.sequence_headers_annex_b().to_vec();
     let spec = CanvasStreamSpec {
         codec: actual_codec,
@@ -290,7 +295,7 @@ pub(crate) fn sync_live_destinations(
             continue;
         }
 
-        if let Err(err) = ParsedRtmpUrl::parse_destination(&dest) {
+        if let Err(err) = StreamTargetUrl::parse_destination(&dest) {
             if st.active_dests.remove(&id).is_some() {
                 st.manager.remove_destination(&id);
             }
@@ -309,6 +314,7 @@ pub(crate) fn sync_live_destinations(
                     st.keyframe_secs,
                     st.requested_codec,
                     st.h_bitrate,
+                    st.quality_preset,
                 ) {
                     Ok((slot, spec)) => {
                         st.enc_h = Some(slot);
@@ -330,6 +336,7 @@ pub(crate) fn sync_live_destinations(
                     st.keyframe_secs,
                     st.requested_codec,
                     st.v_bitrate,
+                    st.quality_preset,
                 ) {
                     Ok((slot, spec)) => {
                         st.enc_v = Some(slot);
@@ -385,7 +392,7 @@ pub(crate) fn start_streaming(
     }
 
     for dest in &enabled {
-        ParsedRtmpUrl::parse_destination(dest).map_err(|e| anyhow!("{}: {e}", dest.name))?;
+        StreamTargetUrl::parse_destination(dest).map_err(|e| anyhow!("{}: {e}", dest.name))?;
     }
 
     let need_h = enabled.iter().any(|d| d.canvas == CanvasKind::Horizontal);
@@ -394,6 +401,7 @@ pub(crate) fn start_streaming(
     let fps = config.stream_profile.fps.clamp(30, 120);
     let keyframe_secs = config.stream_profile.keyframe_interval_secs.clamp(1, 4);
     let requested_codec = config.stream_profile.codec;
+    let quality_preset = config.stream_profile.quality_preset;
     let h_bitrate = config.stream_profile.bitrate_kbps.clamp(1000, 30_000);
     let v_bitrate = config
         .stream_profile
@@ -409,6 +417,7 @@ pub(crate) fn start_streaming(
             keyframe_secs,
             requested_codec,
             h_bitrate,
+            quality_preset,
         )?;
         (Some(slot), Some(spec))
     } else {
@@ -423,6 +432,7 @@ pub(crate) fn start_streaming(
             keyframe_secs,
             requested_codec,
             v_bitrate,
+            quality_preset,
         )?;
         (Some(slot), Some(spec))
     } else {
@@ -471,6 +481,7 @@ pub(crate) fn start_streaming(
         fps,
         keyframe_secs,
         requested_codec,
+        quality_preset,
         h_bitrate,
         v_bitrate,
         pts_clock: WallClockPts::new(fps),
@@ -540,6 +551,10 @@ pub(crate) fn start_recording(
             keyframe_interval_secs: keyframe_secs,
             codec: requested_codec,
             rate_control,
+            quality_preset: config.record_profile.quality_preset,
+            ten_bit: config.record_profile.mode == RecordMode::IndependentCqp
+                && config.record_profile.ten_bit
+                && requested_codec != VideoCodec::H264,
         };
         let out_path = next_recording_path(
             &config.record_profile.output_dir,
@@ -563,10 +578,7 @@ pub(crate) fn start_recording(
             )
         } else {
             let encoder = HardwareVideoEncoder::new(gpu, &enc_cfg)?;
-            let actual_codec = match &encoder {
-                HardwareVideoEncoder::Nvenc(_) => requested_codec,
-                HardwareVideoEncoder::MediaFoundation(_) => VideoCodec::H264,
-            };
+            let actual_codec = encoder.actual_codec();
             let backend = encoder.backend_name();
             (
                 RecordingVideoSource::Dedicated(encoder),
@@ -659,6 +671,8 @@ pub(crate) fn start_replay_buffer(
         rate_control: RateControlMode::Cqp {
             qp: config.record_profile.cqp,
         },
+        quality_preset: config.record_profile.quality_preset,
+        ten_bit: config.record_profile.ten_bit && requested_codec != VideoCodec::H264,
     };
     let track_count = if config.record_profile.multi_track_audio {
         MAX_RECORD_TRACKS
@@ -679,10 +693,7 @@ pub(crate) fn start_replay_buffer(
         )
     } else {
         let encoder = HardwareVideoEncoder::new(gpu, &enc_cfg)?;
-        let actual_codec = match &encoder {
-            HardwareVideoEncoder::Nvenc(_) => requested_codec,
-            HardwareVideoEncoder::MediaFoundation(_) => VideoCodec::H264,
-        };
+        let actual_codec = encoder.actual_codec();
         let backend = encoder.backend_name();
         (
             ReplayVideoSource::Dedicated(encoder),

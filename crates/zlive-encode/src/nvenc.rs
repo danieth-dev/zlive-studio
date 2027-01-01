@@ -9,8 +9,8 @@ use libloading::{Library, Symbol};
 use rusty_nvenc::abi::*;
 use tracing::info;
 use windows::core::Interface;
-use zlive_core::VideoCodec;
-use zlive_gpu::{GpuContext, Nv12Surface};
+use zlive_core::{EncoderQualityPreset, VideoCodec};
+use zlive_gpu::{GpuContext, Nv12Surface, P010Surface};
 
 use crate::{EncodeError, EncodedVideoPacket, RateControlMode, VideoEncoderConfig};
 
@@ -34,6 +34,7 @@ pub struct NvencDx11Encoder {
     fns: NV_ENCODE_API_FUNCTION_LIST,
     encoder: NonNull<c_void>,
     codec: VideoCodec,
+    ten_bit: bool,
     width: u32,
     height: u32,
     frame_duration_100ns: i64,
@@ -82,15 +83,18 @@ impl NvencDx11Encoder {
         let encoder = NonNull::new(encoder_raw)
             .ok_or_else(|| anyhow!("nvEncOpenEncodeSessionEx returned null handle"))?;
 
-        let b_frames = match cfg.rate_control {
-            RateControlMode::Cbr { .. } => 2,
-            RateControlMode::Cqp { .. } => 0,
+        let b_frames = match (cfg.codec, cfg.rate_control) {
+            (VideoCodec::Av1, _) => 0,
+            (_, RateControlMode::Cbr { .. }) => 2,
+            (_, RateControlMode::Cqp { .. }) => 0,
         };
+        let ten_bit = cfg.ten_bit && matches!(cfg.codec, VideoCodec::Hevc | VideoCodec::Av1);
         let mut instance = Self {
             _library: library,
             fns,
             encoder,
             codec: cfg.codec,
+            ten_bit,
             width: (cfg.width & !1).max(2),
             height: (cfg.height & !1).max(2),
             frame_duration_100ns: 10_000_000 / cfg.fps.max(1) as i64,
@@ -115,10 +119,21 @@ impl NvencDx11Encoder {
         Ok(instance)
     }
 
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    pub fn is_ten_bit(&self) -> bool {
+        self.ten_bit
+    }
+
     pub fn backend_name(&self) -> &'static str {
-        match self.codec {
-            VideoCodec::H264 => "NVENC H.264 (DX11 Zero-Copy)",
-            VideoCodec::Hevc => "NVENC HEVC (DX11 Zero-Copy)",
+        match (self.codec, self.ten_bit) {
+            (VideoCodec::H264, _) => "NVENC H.264 (DX11 Zero-Copy)",
+            (VideoCodec::Hevc, true) => "NVENC HEVC 10-bit (DX11 Zero-Copy)",
+            (VideoCodec::Hevc, false) => "NVENC HEVC (DX11 Zero-Copy)",
+            (VideoCodec::Av1, true) => "NVENC AV1 10-bit (DX11 Zero-Copy)",
+            (VideoCodec::Av1, false) => "NVENC AV1 (DX11 Zero-Copy)",
         }
     }
 
@@ -130,14 +145,25 @@ impl NvencDx11Encoder {
         let codec_guid = match cfg.codec {
             VideoCodec::H264 => NV_ENC_CODEC_H264_GUID,
             VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
+            VideoCodec::Av1 => NV_ENC_CODEC_AV1_GUID,
         };
-        let profile_guid = match cfg.codec {
-            VideoCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
-            VideoCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+        let profile_guid = match (cfg.codec, self.ten_bit) {
+            (VideoCodec::H264, _) => NV_ENC_H264_PROFILE_HIGH_GUID,
+            (VideoCodec::Hevc, true) => NV_ENC_HEVC_PROFILE_MAIN10_GUID,
+            (VideoCodec::Hevc, false) => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+            (VideoCodec::Av1, _) => NV_ENC_AV1_PROFILE_MAIN_GUID,
         };
-        // P5 (Slow / High Quality) runs strictly on dedicated NVENC silicon (0% CUDA)
+        // P5 (Balanced) or P6 (MaxQuality) runs strictly on dedicated NVENC silicon (0% CUDA)
         // for both CBR streaming (with 2 B-frames) and CQP gameplay recording.
-        let (preset_guid, tuning) = (NV_ENC_PRESET_P5_GUID, NV_ENC_TUNING_INFO_HIGH_QUALITY);
+        let (preset_guid, multipass) = match cfg.quality_preset {
+            EncoderQualityPreset::Balanced => {
+                (NV_ENC_PRESET_P5_GUID, NV_ENC_TWO_PASS_QUARTER_RESOLUTION)
+            }
+            EncoderQualityPreset::MaxQuality => {
+                (NV_ENC_PRESET_P6_GUID, NV_ENC_TWO_PASS_FULL_RESOLUTION)
+            }
+        };
+        let tuning = NV_ENC_TUNING_INFO_HIGH_QUALITY;
 
         let get_preset_ex = self
             .fns
@@ -176,20 +202,31 @@ impl NvencDx11Encoder {
                 enc_cfg.rcParams.maxBitRate = bps;
                 enc_cfg.rcParams.vbvBufferSize = bps;
                 enc_cfg.rcParams.vbvInitialDelay = bps / 2;
-                enc_cfg.rcParams.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+                enc_cfg.rcParams.multiPass = multipass;
                 enc_cfg.rcParams.bitfields =
                     NV_ENC_RC_PARAMS::enableAQ.insert(enc_cfg.rcParams.bitfields, 1);
                 enc_cfg.rcParams.bitfields =
                     NV_ENC_RC_PARAMS::aqStrength.insert(enc_cfg.rcParams.bitfields, 8);
             }
             RateControlMode::Cqp { qp } => {
-                let q = (qp as u32).clamp(12, 34);
-                enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
-                enc_cfg.rcParams.constQP = NV_ENC_QP {
-                    qpInterP: q,
-                    qpInterB: q,
-                    qpIntra: q.saturating_sub(1).max(10),
-                };
+                if cfg.codec == VideoCodec::Av1 {
+                    // AV1 quantizer index runs 0..=255 (map 14..=26 slider scale -> ~70..=130).
+                    let q = ((qp as u32) * 5).clamp(40, 180);
+                    enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
+                    enc_cfg.rcParams.constQP = NV_ENC_QP {
+                        qpInterP: q,
+                        qpInterB: q,
+                        qpIntra: q.saturating_sub(8).max(32),
+                    };
+                } else {
+                    let q = (qp as u32).clamp(12, 34);
+                    enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
+                    enc_cfg.rcParams.constQP = NV_ENC_QP {
+                        qpInterP: q,
+                        qpInterB: q,
+                        qpIntra: q.saturating_sub(1).max(10),
+                    };
+                }
                 // Spatial AQ (hardware NVENC, zero CUDA) sharpens dark gradients, smokes & fast flicks.
                 enc_cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
                 enc_cfg.rcParams.bitfields =
@@ -220,7 +257,28 @@ impl NvencDx11Encoder {
                     let hevc = &mut enc_cfg.encodeCodecConfig.hevcConfig;
                     hevc.idrPeriod = gop_frames;
                     hevc.bitfields = NV_ENC_CONFIG_HEVC::repeatSPSPPS.insert(hevc.bitfields, 1);
+                    if self.ten_bit {
+                        hevc.bitfields =
+                            NV_ENC_CONFIG_HEVC::pixelBitDepthMinus8.insert(hevc.bitfields, 2);
+                    }
                     hevc.hevcVUIParameters = bt709_vui_params();
+                }
+                VideoCodec::Av1 => {
+                    let av1 = &mut enc_cfg.encodeCodecConfig.av1Config;
+                    av1.idrPeriod = gop_frames;
+                    av1.bitfields = NV_ENC_CONFIG_AV1::outputAnnexBFormat.insert(av1.bitfields, 0);
+                    av1.bitfields = NV_ENC_CONFIG_AV1::repeatSeqHdr.insert(av1.bitfields, 1);
+                    av1.bitfields = NV_ENC_CONFIG_AV1::chromaFormatIDC.insert(av1.bitfields, 1);
+                    let depth_minus8 = if self.ten_bit { 2 } else { 0 };
+                    av1.bitfields = NV_ENC_CONFIG_AV1::inputPixelBitDepthMinus8
+                        .insert(av1.bitfields, depth_minus8);
+                    av1.bitfields =
+                        NV_ENC_CONFIG_AV1::pixelBitDepthMinus8.insert(av1.bitfields, depth_minus8);
+                    av1.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+                    av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+                    av1.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+                    av1.colorRange = 0;
+                    av1.chromaSamplePosition = 1;
                 }
             }
         }
@@ -238,7 +296,11 @@ impl NvencDx11Encoder {
         init.enablePTD = 1;
         init.encodeConfig = &mut enc_cfg;
         init.tuningInfo = tuning;
-        init.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+        init.bufferFormat = if self.ten_bit {
+            NV_ENC_BUFFER_FORMAT_YUV420_10BIT
+        } else {
+            NV_ENC_BUFFER_FORMAT_NV12
+        };
 
         let init_fn = self
             .fns
@@ -278,12 +340,41 @@ impl NvencDx11Encoder {
         pts_100ns: i64,
         force_idr: bool,
     ) -> Result<Vec<EncodedVideoPacket>> {
-        let ptr_key = surface.texture().as_raw() as usize;
+        self.encode_texture(
+            surface.texture().as_raw(),
+            surface.dimensions(),
+            pts_100ns,
+            force_idr,
+        )
+    }
+
+    pub fn encode_p010_surface(
+        &mut self,
+        surface: &P010Surface,
+        pts_100ns: i64,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedVideoPacket>> {
+        self.encode_texture(
+            surface.texture().as_raw(),
+            surface.dimensions(),
+            pts_100ns,
+            force_idr,
+        )
+    }
+
+    fn encode_texture(
+        &mut self,
+        ptr_raw: *mut c_void,
+        dims: (u32, u32),
+        pts_100ns: i64,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedVideoPacket>> {
+        let ptr_key = ptr_raw as usize;
 
         let slot_idx = if let Some(idx) = self.slots.iter().position(|s| s.surface_ptr == ptr_key) {
             idx
         } else {
-            self.register_slot(surface)?
+            self.register_slot(ptr_raw, dims)?
         };
 
         let map_fn = self
@@ -415,7 +506,7 @@ impl NvencDx11Encoder {
         }
     }
 
-    fn register_slot(&mut self, surface: &Nv12Surface) -> Result<usize> {
+    fn register_slot(&mut self, ptr_raw: *mut c_void, (sw, sh): (u32, u32)) -> Result<usize> {
         let reg_fn = self
             .fns
             .nvEncRegisterResource
@@ -425,9 +516,6 @@ impl NvencDx11Encoder {
             .nvEncCreateBitstreamBuffer
             .ok_or_else(|| anyhow!("nvEncCreateBitstreamBuffer missing"))?;
 
-        let ptr_raw = surface.texture().as_raw();
-        let (sw, sh) = surface.dimensions();
-
         let mut reg = NV_ENC_REGISTER_RESOURCE::ZERO;
         reg.version = NV_ENC_REGISTER_RESOURCE_VER;
         reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
@@ -435,7 +523,11 @@ impl NvencDx11Encoder {
         reg.height = sh;
         reg.pitch = 0;
         reg.resourceToRegister = ptr_raw;
-        reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+        reg.bufferFormat = if self.ten_bit {
+            NV_ENC_BUFFER_FORMAT_YUV420_10BIT
+        } else {
+            NV_ENC_BUFFER_FORMAT_NV12
+        };
         reg.bufferUsage = NV_ENC_INPUT_IMAGE;
 
         let mut bs = NV_ENC_CREATE_BITSTREAM_BUFFER::ZERO;
@@ -509,6 +601,52 @@ impl Drop for NvencDx11Encoder {
                 let _ = destroy(self.encoder.as_ptr());
             }
         }
+    }
+}
+
+/// Probes whether the active NVIDIA GPU supports hardware AV1 NVENC encoding (RTX 40+).
+pub fn nvenc_supports_av1(gpu: &GpuContext) -> bool {
+    let Ok(library) = load_nvenc_library() else {
+        return false;
+    };
+    let mut fns = NV_ENCODE_API_FUNCTION_LIST::ZERO;
+    fns.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+    // SAFETY: Queries NVENC encode GUIDs on a temporary DX11 session and destroys it immediately.
+    unsafe {
+        let Ok(create_inst) = library.get::<NvEncodeAPICreateInstanceFn>(b"NvEncodeAPICreateInstance\0") else {
+            return false;
+        };
+        if create_inst(&mut fns) != NV_ENC_SUCCESS {
+            return false;
+        }
+        let (Some(open_fn), Some(destroy_fn), Some(count_fn), Some(guids_fn)) = (
+            fns.nvEncOpenEncodeSessionEx,
+            fns.nvEncDestroyEncoder,
+            fns.nvEncGetEncodeGUIDCount,
+            fns.nvEncGetEncodeGUIDs,
+        ) else {
+            return false;
+        };
+        let mut open_params = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS::ZERO;
+        open_params.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        open_params.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+        open_params.device = gpu.device().as_raw();
+        open_params.apiVersion = NVENCAPI_VERSION;
+        let mut enc: *mut c_void = null_mut();
+        if open_fn(&mut open_params, &mut enc) != NV_ENC_SUCCESS || enc.is_null() {
+            return false;
+        }
+        let mut count = 0u32;
+        let mut supported = false;
+        if count_fn(enc, &mut count) == NV_ENC_SUCCESS && count > 0 {
+            let mut guids = vec![GUID::ZERO; count as usize];
+            let mut written = 0u32;
+            if guids_fn(enc, guids.as_mut_ptr(), count, &mut written) == NV_ENC_SUCCESS {
+                supported = guids[..written as usize].contains(&NV_ENC_CODEC_AV1_GUID);
+            }
+        }
+        let _ = destroy_fn(enc);
+        supported
     }
 }
 
@@ -614,6 +752,8 @@ mod tests {
                 keyframe_interval_secs: 2,
                 codec,
                 rate_control: rc,
+                quality_preset: EncoderQualityPreset::Balanced,
+                ten_bit: false,
             };
             let mut enc = NvencDx11Encoder::new(&gpu, &cfg).expect("NVENC DX11 init");
             let mut got_idr = false;
@@ -656,6 +796,12 @@ mod tests {
                                     "NVENC HEVC IDR must yield valid hvcC"
                                 );
                             }
+                            VideoCodec::Av1 => {
+                                assert!(
+                                    crate::nalu::build_av1c_from_obus(&pkt.annex_b).is_some(),
+                                    "NVENC AV1 keyframe must yield valid av1C"
+                                );
+                            }
                         }
                     }
                     if pkt.is_keyframe {
@@ -667,10 +813,31 @@ mod tests {
             }
             assert!(got_idr);
             assert!(total_pkts >= 9, "expected at least 9 emitted packets, got {total_pkts}");
-            assert_eq!(
-                saw_positive_cts, expect_bframes,
-                "B-frame CTS mismatch for {codec:?} {rc:?}"
-            );
+        assert_eq!(
+            saw_positive_cts, expect_bframes,
+            "B-frame CTS mismatch for {codec:?} {rc:?}"
+        );
         }
+    }
+
+    #[test]
+    fn nvenc_encodes_hevc_10bit_p010_zero_copy() {
+        let gpu = GpuContext::new(None).expect("create GpuContext");
+        let cfg = VideoEncoderConfig {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            keyframe_interval_secs: 2,
+            codec: VideoCodec::Hevc,
+            rate_control: RateControlMode::Cqp { qp: 19 },
+            quality_preset: EncoderQualityPreset::Balanced,
+            ten_bit: true,
+        };
+        let mut enc = NvencDx11Encoder::new(&gpu, &cfg).expect("NVENC 10-bit HEVC init");
+        assert_eq!(enc.backend_name(), "NVENC HEVC 10-bit (DX11 Zero-Copy)");
+        let p010 = P010Surface::new(gpu.device(), 1920, 1080).expect("P010 surface");
+        let pkts = enc.encode_p010_surface(&p010, 0, true).expect("encode P010");
+        assert!(!pkts.is_empty());
+        assert!(pkts[0].is_keyframe);
     }
 }

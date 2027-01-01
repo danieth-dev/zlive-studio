@@ -11,11 +11,12 @@ use zlive_capture::{
     enumerate_windows,
 };
 use zlive_core::{
-    CanvasKind, DestinationConfig, EngineTelemetry, Layer, SourceKind, StudioConfig, ViewportMode,
+    CanvasKind, DestinationConfig, EngineTelemetry, Layer, ScaleFilter, SourceKind, StudioConfig,
+    ViewportMode,
 };
-use zlive_encode::{RecordingStats, ReplayBufferStats, next_clip_path};
+use zlive_encode::{RecordingStats, ReplayBufferStats, next_clip_path, nvenc_supports_av1};
 use zlive_gpu::{
-    Compositor, DrawLayer, GpuContext, HighResFramePacer, Nv12Converter, Nv12Surface,
+    Compositor, DrawLayer, GpuContext, HighResFramePacer, Nv12Converter, Nv12Surface, P010Surface,
     query_process_ram_mb, set_current_thread_high_priority,
 };
 use zlive_stream::StreamStats;
@@ -48,6 +49,7 @@ pub enum EngineCommand {
         fps: u32,
         game_mode: bool,
         viewport_mode: ViewportMode,
+        scale_filter: ScaleFilter,
     },
     TriggerFade {
         duration_ms: u32,
@@ -104,12 +106,14 @@ impl VideoEngineHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let gpu_name = gpu.adapter_info().name.clone();
         let gpu_vram_mb = gpu.adapter_info().dedicated_vram_mb;
+        let av1_supported = nvenc_supports_av1(&gpu);
         let snapshot = Arc::new(RwLock::new(Arc::new(EngineSnapshot {
             telemetry: EngineTelemetry {
                 gpu_name,
                 gpu_vram_mb,
                 compositor_fps: initial_config.stream_profile.fps as f32,
                 process_ram_mb: query_process_ram_mb(),
+                av1_supported,
                 ..Default::default()
             },
             recording_stats: RecordingStats::default(),
@@ -132,6 +136,7 @@ impl VideoEngineHandle {
         let initial_fps = initial_config.stream_profile.fps.clamp(30, 120);
         let initial_game_mode = initial_config.game_mode;
         let initial_viewport_mode = initial_config.viewport_mode;
+        let initial_scale_filter = initial_config.scale_filter;
 
         let stop_bg = Arc::clone(&stop);
         let snap_bg = Arc::clone(&snapshot);
@@ -150,6 +155,7 @@ impl VideoEngineHandle {
                     initial_fps,
                     initial_game_mode,
                     initial_viewport_mode,
+                    initial_scale_filter,
                     cmd_rx,
                     snap_bg,
                     stop_bg,
@@ -201,11 +207,13 @@ fn engine_thread_loop(
     mut target_fps: u32,
     mut game_mode: bool,
     mut viewport_mode: ViewportMode,
+    initial_scale_filter: ScaleFilter,
     cmd_rx: mpsc::Receiver<EngineCommand>,
     snapshot: Arc<RwLock<Arc<EngineSnapshot>>>,
     stop: Arc<AtomicBool>,
 ) {
     set_current_thread_high_priority();
+    compositor.set_scale_filter(initial_scale_filter);
     let mut captures = CaptureManager::new();
     let mut cached_displays: Arc<[DisplayInfo]> = Arc::from(captures.displays());
     let mut cached_windows: Arc<[WindowInfo]> = Arc::from(captures.windows());
@@ -218,9 +226,14 @@ fn engine_thread_loop(
 
     let mut nv12_h_index = 0usize;
     let mut nv12_v_index = 0usize;
+    let mut p010_h: Option<[P010Surface; 4]> = None;
+    let mut p010_v: Option<[P010Surface; 4]> = None;
+    let mut p010_h_index = 0usize;
+    let mut p010_v_index = 0usize;
 
     let gpu_name = gpu.adapter_info().name.clone();
     let gpu_vram_mb = gpu.adapter_info().dedicated_vram_mb;
+    let av1_supported = nvenc_supports_av1(&gpu);
     let mut last_tick_stats = Instant::now();
     let mut frames_in_window = 0u32;
     let mut gpu_ms_accum = 0.0f32;
@@ -262,11 +275,13 @@ fn engine_thread_loop(
                     fps,
                     game_mode: gm,
                     viewport_mode: vm,
+                    scale_filter,
                 } => {
                     layers = next_layers;
                     target_fps = fps.clamp(30, 120);
                     game_mode = gm;
                     viewport_mode = vm;
+                    compositor.set_scale_filter(scale_filter);
                     sizes_dirty = true;
                 }
                 EngineCommand::TriggerFade { duration_ms } => {
@@ -404,31 +419,70 @@ fn engine_thread_loop(
             }
         }
 
-        // 2. Capture (WGC) + Dual Composite (skip unused 9:16 when 16:9-only/Game Mode, and skip
-        //    compositing altogether when minimized without active recording/replay/stream).
+        // 2. Capture (WGC) + Selective Dual Composite:
+        //    - Skip any canvas not needed by active outputs or visible UI viewport.
+        //    - Skip keyed-mutex preview publication when minimized, in Game Mode, or hidden by ViewportMode.
         let work_start = Instant::now();
         let active_pipeline = recording.is_some() || replay.is_some() || streaming.is_some();
-        let need_v_nv12 = recording
-            .as_ref()
-            .is_some_and(|r| r.tracks.iter().any(|t| t.canvas == CanvasKind::Vertical))
-            || replay
-                .as_ref()
-                .is_some_and(|r| r.canvas == CanvasKind::Vertical)
-            || streaming.as_ref().is_some_and(|s| s.enc_v.is_some());
-        let render_vertical =
-            need_v_nv12 || (!game_mode && viewport_mode != ViewportMode::HorizontalOnly);
-        if active_pipeline || !window_minimized {
-            captures.sync_and_poll(&gpu, &layers);
-            composite_scene(&gpu, &mut compositor, &captures, &layers, render_vertical);
-        }
+        let need_h_p010 = recording.as_ref().is_some_and(|r| {
+            r.tracks.iter().any(|t| {
+                t.canvas == CanvasKind::Horizontal
+                    && matches!(&t.video_source, RecordingVideoSource::Dedicated(e) if e.is_ten_bit())
+            })
+        }) || replay.as_ref().is_some_and(|r| {
+            r.canvas == CanvasKind::Horizontal
+                && matches!(&r.video_source, ReplayVideoSource::Dedicated(e) if e.is_ten_bit())
+        });
+        let need_v_p010 = recording.as_ref().is_some_and(|r| {
+            r.tracks.iter().any(|t| {
+                t.canvas == CanvasKind::Vertical
+                    && matches!(&t.video_source, RecordingVideoSource::Dedicated(e) if e.is_ten_bit())
+            })
+        }) || replay.as_ref().is_some_and(|r| {
+            r.canvas == CanvasKind::Vertical
+                && matches!(&r.video_source, ReplayVideoSource::Dedicated(e) if e.is_ten_bit())
+        });
 
-        let need_h_nv12 = recording
-            .as_ref()
-            .is_some_and(|r| r.tracks.iter().any(|t| t.canvas == CanvasKind::Horizontal))
-            || replay
-                .as_ref()
-                .is_some_and(|r| r.canvas == CanvasKind::Horizontal)
-            || streaming.as_ref().is_some_and(|s| s.enc_h.is_some());
+        let need_h_nv12 = recording.as_ref().is_some_and(|r| {
+            r.tracks.iter().any(|t| {
+                t.canvas == CanvasKind::Horizontal
+                    && matches!(&t.video_source, RecordingVideoSource::Dedicated(e) if !e.is_ten_bit())
+            })
+        }) || replay.as_ref().is_some_and(|r| {
+            r.canvas == CanvasKind::Horizontal
+                && matches!(&r.video_source, ReplayVideoSource::Dedicated(e) if !e.is_ten_bit())
+        }) || streaming.as_ref().is_some_and(|s| s.enc_h.is_some());
+        let need_v_nv12 = recording.as_ref().is_some_and(|r| {
+            r.tracks.iter().any(|t| {
+                t.canvas == CanvasKind::Vertical
+                    && matches!(&t.video_source, RecordingVideoSource::Dedicated(e) if !e.is_ten_bit())
+            })
+        }) || replay.as_ref().is_some_and(|r| {
+            r.canvas == CanvasKind::Vertical
+                && matches!(&r.video_source, ReplayVideoSource::Dedicated(e) if !e.is_ten_bit())
+        }) || streaming.as_ref().is_some_and(|s| s.enc_v.is_some());
+
+        let ui_preview_visible = !window_minimized && !game_mode;
+        let publish_h_preview = ui_preview_visible && viewport_mode != ViewportMode::VerticalOnly;
+        let publish_v_preview = ui_preview_visible && viewport_mode != ViewportMode::HorizontalOnly;
+        let render_horizontal = need_h_nv12 || need_h_p010 || publish_h_preview;
+        let render_vertical = need_v_nv12 || need_v_p010 || publish_v_preview;
+
+        if render_horizontal || render_vertical {
+            captures.sync_and_poll(&gpu, &layers);
+            composite_scene_selective(
+                &gpu,
+                &mut compositor,
+                &captures,
+                &layers,
+                CompositePlan {
+                    render_horizontal,
+                    publish_horizontal_preview: publish_h_preview,
+                    render_vertical,
+                    publish_vertical_preview: publish_v_preview,
+                },
+            );
+        }
 
         let h_surface = if need_h_nv12 {
             let surf = &nv12_h[nv12_h_index];
@@ -444,6 +498,50 @@ fn engine_thread_loop(
             nv12_v_index = (nv12_v_index + 1) % nv12_v.len();
             nv12_conv.convert(&gpu, compositor.vertical_srv(), surf);
             Some(surf)
+        } else {
+            None
+        };
+
+        let h_p010_surface = if need_h_p010 {
+            if p010_h.is_none() {
+                let (w, h) = CanvasKind::Horizontal.dimensions();
+                if let (Ok(s0), Ok(s1), Ok(s2), Ok(s3)) = (
+                    P010Surface::new(gpu.device(), w, h),
+                    P010Surface::new(gpu.device(), w, h),
+                    P010Surface::new(gpu.device(), w, h),
+                    P010Surface::new(gpu.device(), w, h),
+                ) {
+                    p010_h = Some([s0, s1, s2, s3]);
+                }
+            }
+            p010_h.as_ref().map(|pool| {
+                let surf = &pool[p010_h_index];
+                p010_h_index = (p010_h_index + 1) % pool.len();
+                nv12_conv.convert_p010(&gpu, compositor.horizontal_srv(), surf);
+                surf
+            })
+        } else {
+            None
+        };
+
+        let v_p010_surface = if need_v_p010 {
+            if p010_v.is_none() {
+                let (w, h) = CanvasKind::Vertical.dimensions();
+                if let (Ok(s0), Ok(s1), Ok(s2), Ok(s3)) = (
+                    P010Surface::new(gpu.device(), w, h),
+                    P010Surface::new(gpu.device(), w, h),
+                    P010Surface::new(gpu.device(), w, h),
+                    P010Surface::new(gpu.device(), w, h),
+                ) {
+                    p010_v = Some([s0, s1, s2, s3]);
+                }
+            }
+            p010_v.as_ref().map(|pool| {
+                let surf = &pool[p010_v_index];
+                p010_v_index = (p010_v_index + 1) % pool.len();
+                nv12_conv.convert_p010(&gpu, compositor.vertical_srv(), surf);
+                surf
+            })
         } else {
             None
         };
@@ -555,23 +653,45 @@ fn engine_thread_loop(
                         }
                     }
                     RecordingVideoSource::Dedicated(encoder) => {
-                        let target_surf = match track.canvas {
-                            CanvasKind::Horizontal => h_surface,
-                            CanvasKind::Vertical => v_surface,
+                        let enc_res = if encoder.is_ten_bit() {
+                            let target_p010 = match track.canvas {
+                                CanvasKind::Horizontal => h_p010_surface,
+                                CanvasKind::Vertical => v_p010_surface,
+                            };
+                            target_p010.map(|surf| {
+                                let (pts_100ns, duration_100ns) = track.pts_clock.next();
+                                let force_idr = track.force_idr_next
+                                    || (track.frame_index % track.gop_frames == 0);
+                                track.force_idr_next = false;
+                                encoder.encode_p010_surface(
+                                    &gpu,
+                                    surf,
+                                    pts_100ns,
+                                    duration_100ns,
+                                    force_idr,
+                                )
+                            })
+                        } else {
+                            let target_surf = match track.canvas {
+                                CanvasKind::Horizontal => h_surface,
+                                CanvasKind::Vertical => v_surface,
+                            };
+                            target_surf.map(|surf| {
+                                let (pts_100ns, duration_100ns) = track.pts_clock.next();
+                                let force_idr = track.force_idr_next
+                                    || (track.frame_index % track.gop_frames == 0);
+                                track.force_idr_next = false;
+                                encoder.encode_nv12_surface(
+                                    &gpu,
+                                    surf,
+                                    pts_100ns,
+                                    duration_100ns,
+                                    force_idr,
+                                )
+                            })
                         };
-                        if let Some(surf) = target_surf {
-                            let (pts_100ns, duration_100ns) = track.pts_clock.next();
-                            let force_idr = track.force_idr_next
-                                || (track.frame_index % track.gop_frames == 0);
-                            track.force_idr_next = false;
-
-                            match encoder.encode_nv12_surface(
-                                &gpu,
-                                surf,
-                                pts_100ns,
-                                duration_100ns,
-                                force_idr,
-                            ) {
+                        if let Some(res) = enc_res {
+                            match res {
                                 Ok(pkts) => {
                                     track.frame_index += 1;
                                     for pkt in pkts {
@@ -605,23 +725,45 @@ fn engine_thread_loop(
                     }
                 }
                 ReplayVideoSource::Dedicated(encoder) => {
-                    let target_surf = match rb.canvas {
-                        CanvasKind::Horizontal => h_surface,
-                        CanvasKind::Vertical => v_surface,
+                    let enc_res = if encoder.is_ten_bit() {
+                        let target_p010 = match rb.canvas {
+                            CanvasKind::Horizontal => h_p010_surface,
+                            CanvasKind::Vertical => v_p010_surface,
+                        };
+                        target_p010.map(|surf| {
+                            let (pts_100ns, duration_100ns) = rb.pts_clock.next();
+                            let force_idr =
+                                rb.force_idr_next || (rb.frame_index % rb.gop_frames == 0);
+                            rb.force_idr_next = false;
+                            encoder.encode_p010_surface(
+                                &gpu,
+                                surf,
+                                pts_100ns,
+                                duration_100ns,
+                                force_idr,
+                            )
+                        })
+                    } else {
+                        let target_surf = match rb.canvas {
+                            CanvasKind::Horizontal => h_surface,
+                            CanvasKind::Vertical => v_surface,
+                        };
+                        target_surf.map(|surf| {
+                            let (pts_100ns, duration_100ns) = rb.pts_clock.next();
+                            let force_idr =
+                                rb.force_idr_next || (rb.frame_index % rb.gop_frames == 0);
+                            rb.force_idr_next = false;
+                            encoder.encode_nv12_surface(
+                                &gpu,
+                                surf,
+                                pts_100ns,
+                                duration_100ns,
+                                force_idr,
+                            )
+                        })
                     };
-                    if let Some(surf) = target_surf {
-                        let (pts_100ns, duration_100ns) = rb.pts_clock.next();
-                        let force_idr =
-                            rb.force_idr_next || (rb.frame_index % rb.gop_frames == 0);
-                        rb.force_idr_next = false;
-
-                        match encoder.encode_nv12_surface(
-                            &gpu,
-                            surf,
-                            pts_100ns,
-                            duration_100ns,
-                            force_idr,
-                        ) {
+                    if let Some(res) = enc_res {
+                        match res {
                             Ok(pkts) => {
                                 rb.frame_index += 1;
                                 for pkt in pkts {
@@ -758,6 +900,7 @@ fn engine_thread_loop(
                     active_nvenc_sessions: active_sessions,
                     stream_kbps: stream_stats.total_kbps,
                     record_kbps: last_record_kbps,
+                    av1_supported,
                     ..Default::default()
                 },
                 recording_stats: rec_stats,
@@ -812,6 +955,14 @@ fn engine_thread_loop(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CompositePlan {
+    render_horizontal: bool,
+    publish_horizontal_preview: bool,
+    render_vertical: bool,
+    publish_vertical_preview: bool,
+}
+
 pub fn composite_scene(
     gpu: &GpuContext,
     compositor: &mut Compositor,
@@ -819,8 +970,33 @@ pub fn composite_scene(
     layers: &[Layer],
     render_vertical: bool,
 ) {
-    let mut h_layers = Vec::with_capacity(layers.len());
-    let mut v_layers = if render_vertical {
+    composite_scene_selective(
+        gpu,
+        compositor,
+        captures,
+        layers,
+        CompositePlan {
+            render_horizontal: true,
+            publish_horizontal_preview: true,
+            render_vertical,
+            publish_vertical_preview: render_vertical,
+        },
+    );
+}
+
+fn composite_scene_selective(
+    gpu: &GpuContext,
+    compositor: &mut Compositor,
+    captures: &CaptureManager,
+    layers: &[Layer],
+    plan: CompositePlan,
+) {
+    let mut h_layers = if plan.render_horizontal {
+        Vec::with_capacity(layers.len())
+    } else {
+        Vec::new()
+    };
+    let mut v_layers = if plan.render_vertical {
         Vec::with_capacity(layers.len())
     } else {
         Vec::new()
@@ -833,14 +1009,16 @@ pub fn composite_scene(
             _ => [0.08, 0.09, 0.13, 1.0],
         };
 
-        h_layers.push(DrawLayer {
-            transform: layer.horizontal.clone(),
-            solid_color,
-            texture: srv,
-            texture_size: tex_size,
-            use_source_alpha: use_alpha,
-        });
-        if render_vertical {
+        if plan.render_horizontal {
+            h_layers.push(DrawLayer {
+                transform: layer.horizontal.clone(),
+                solid_color,
+                texture: srv,
+                texture_size: tex_size,
+                use_source_alpha: use_alpha,
+            });
+        }
+        if plan.render_vertical {
             v_layers.push(DrawLayer {
                 transform: layer.vertical.clone(),
                 solid_color,
@@ -851,9 +1029,21 @@ pub fn composite_scene(
         }
     }
 
-    compositor.render_canvas(gpu, CanvasKind::Horizontal, &h_layers);
-    if render_vertical {
-        compositor.render_canvas(gpu, CanvasKind::Vertical, &v_layers);
+    if plan.render_horizontal {
+        compositor.render_canvas_with_preview(
+            gpu,
+            CanvasKind::Horizontal,
+            &h_layers,
+            plan.publish_horizontal_preview,
+        );
+    }
+    if plan.render_vertical {
+        compositor.render_canvas_with_preview(
+            gpu,
+            CanvasKind::Vertical,
+            &v_layers,
+            plan.publish_vertical_preview,
+        );
     }
     gpu.flush();
 }

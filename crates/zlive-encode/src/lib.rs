@@ -7,7 +7,7 @@ pub mod recorder;
 pub mod replay;
 
 pub use fmp4::Fmp4Writer;
-pub use nvenc::NvencDx11Encoder;
+pub use nvenc::{NvencDx11Encoder, nvenc_supports_av1};
 pub use recorder::{RecordingStats, RecordingWriter, next_recording_path};
 pub use replay::{ReplayBufferStats, ReplayBufferWriter, next_clip_path};
 pub use zlive_core::VideoCodec;
@@ -16,7 +16,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use anyhow::Result;
-use zlive_gpu::{GpuContext, Nv12Surface};
+use zlive_gpu::{GpuContext, Nv12Surface, P010Surface};
 
 /// Typed hardware/software encoder error allowing callers to distinguish recoverable
 /// GPU session limits or device-lost events from generic I/O or initialization failures.
@@ -78,6 +78,8 @@ pub struct VideoEncoderConfig {
     pub keyframe_interval_secs: u32,
     pub codec: VideoCodec,
     pub rate_control: RateControlMode,
+    pub quality_preset: zlive_core::EncoderQualityPreset,
+    pub ten_bit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -103,9 +105,19 @@ impl HardwareVideoEncoder {
         match NvencDx11Encoder::new(gpu, cfg) {
             Ok(enc) => Ok(Self::Nvenc(Box::new(enc))),
             Err(nv_err) => {
-                if cfg.codec == VideoCodec::Hevc {
+                if cfg.codec == VideoCodec::Av1 {
                     tracing::warn!(
-                        "NVENC HEVC unavailable ({nv_err:#}); trying H.264 Media Foundation fallback"
+                        "NVENC AV1 unavailable ({nv_err:#}); trying NVENC HEVC fallback"
+                    );
+                    let mut hevc_cfg = cfg.clone();
+                    hevc_cfg.codec = VideoCodec::Hevc;
+                    if let Ok(hevc_enc) = NvencDx11Encoder::new(gpu, &hevc_cfg) {
+                        return Ok(Self::Nvenc(Box::new(hevc_enc)));
+                    }
+                }
+                if cfg.codec == VideoCodec::Hevc || cfg.codec == VideoCodec::Av1 {
+                    tracing::warn!(
+                        "NVENC HEVC/AV1 unavailable ({nv_err:#}); trying H.264 Media Foundation fallback"
                     );
                 } else {
                     tracing::warn!(
@@ -118,10 +130,24 @@ impl HardwareVideoEncoder {
         }
     }
 
+    pub fn actual_codec(&self) -> VideoCodec {
+        match self {
+            Self::Nvenc(n) => n.codec(),
+            Self::MediaFoundation(m) => m.codec(),
+        }
+    }
+
     pub fn backend_name(&self) -> &'static str {
         match self {
             Self::Nvenc(n) => n.backend_name(),
-            Self::MediaFoundation(_) => "MediaFoundation H.264",
+            Self::MediaFoundation(m) => m.backend_name(),
+        }
+    }
+
+    pub fn is_ten_bit(&self) -> bool {
+        match self {
+            Self::Nvenc(n) => n.is_ten_bit(),
+            Self::MediaFoundation(_) => false,
         }
     }
 
@@ -130,6 +156,30 @@ impl HardwareVideoEncoder {
             Self::Nvenc(n) => n.sequence_headers_annex_b(),
             Self::MediaFoundation(_) => &[],
         }
+    }
+
+    pub fn encode_p010_surface(
+        &mut self,
+        _gpu: &GpuContext,
+        surface: &P010Surface,
+        pts_100ns: i64,
+        duration_100ns: i64,
+        force_idr: bool,
+    ) -> Result<Vec<EncodedVideoPacket>> {
+        let mut pkts = match self {
+            Self::Nvenc(n) => n.encode_p010_surface(surface, pts_100ns, force_idr)?,
+            Self::MediaFoundation(_) => {
+                return Err(anyhow::anyhow!(
+                    "10-bit P010 encoding requires NVENC hardware encoder"
+                ));
+            }
+        };
+        if duration_100ns > 0 {
+            for pkt in &mut pkts {
+                pkt.duration_100ns = duration_100ns;
+            }
+        }
+        Ok(pkts)
     }
 
     pub fn encode_nv12_surface(

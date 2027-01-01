@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="es" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZLive Studio — Transmite y disfruta.</title>
+  <meta name="description" content="Un estudio de directo y grabación nativo para Windows 11. Hecho en Rust para que todo fluya." />
+  <meta property="og:title" content="ZLive Studio — Transmite y disfruta." />
+  <meta property="og:description" content="Estudio de directo y grabación nativo para Windows 11 en Rust y Direct3D 11. Lienzo dual 16:9 + 9:16, Multistream y mezclador WASAPI." />
+  <meta property="og:image" content="./images/zlive-view-doble.png" />
+  <meta property="og:type" content="website" />
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" src="./tailwind.config.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    [hidden] { display: none !important; }
+    @media (prefers-reduced-motion: no-preference) {
+      html { scroll-behavior: smooth; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
+    }
+    body {
+      background-color: #070709;
+      color: #F4F4F6;
+      font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    @keyframes word-blur-in {
+      0% {
+        opacity: 0;
+        filter: blur(12px);
+        transform: translateY(10px);
+      }
+      100% {
+        opacity: 1;
+        filter: blur(0);
+        transform: translateY(0);
+      }
+    }
+    .blur-word {
+      display: inline-block;
+      opacity: 0;
+      animation: word-blur-in 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+      will-change: opacity, filter, transform;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .blur-word {
+        opacity: 1;
+        animation: none;
+      }
+      .reveal-item {
+        opacity: 1 !important;
+        filter: none !important;
+        transform: none !important;
+      }
+    }
+    .reveal-item {
+      opacity: 0;
+      filter: blur(8px);
+      transform: translateY(14px);
+      transition: opacity 600ms cubic-bezier(0.22, 1, 0.36, 1),
+                  filter 600ms cubic-bezier(0.22, 1, 0.36, 1),
+                  transform 600ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .reveal-item.is-visible {
+      opacity: 1;
+      filter: blur(0);
+      transform: translateY(0);
+    }
+    @keyframes lava-drift-a {
+      0% { transform: translate3d(-6%, -4%, 0) scale(1); }
+      50% { transform: translate3d(8%, 6%, 0) scale(1.08); }
+      100% { transform: translate3d(-2%, 10%, 0) scale(0.96); }
+    }
+    @keyframes lava-drift-b {
+      0% { transform: translate3d(6%, 4%, 0) scale(1.04); }
+      50% { transform: translate3d(-8%, -6%, 0) scale(0.95); }
+      100% { transform: translate3d(4%, -8%, 0) scale(1.06); }
+    }
+    .lava-blob-a {
+      animation: lava-drift-a 22s ease-in-out infinite alternate;
+      will-change: transform;
+    }
+    .lava-blob-b {
+      animation: lava-drift-b 26s ease-in-out infinite alternate;
+      will-change: transform;
+    }
+  </style>
+</head>
+<body class="bg-canvas text-text-primary min-h-screen antialiased selection:bg-accent-soft selection:text-accent-text relative overflow-x-hidden">
+  <!-- Ambient Lava + Cursor Backlight -->
+  <div class="fixed inset-0 overflow-hidden pointer-events-none z-0" aria-hidden="true">
+    <div class="lava-blob-a absolute -top-40 left-1/4 w-[680px] h-[520px] rounded-full opacity-100" style="background: radial-gradient(circle, rgba(225, 29, 56, 0.10) 0%, rgba(41, 16, 21, 0.05) 45%, transparent 72%); filter: blur(90px);"></div>
+    <div class="lava-blob-b absolute top-1/3 -right-32 w-[620px] h-[560px] rounded-full opacity-100" style="background: radial-gradient(circle, rgba(52, 52, 62, 0.22) 0%, rgba(41, 16, 21, 0.08) 45%, transparent 72%); filter: blur(100px);"></div>
+    <div id="cursor-glow" class="absolute top-0 left-0 w-[640px] h-[640px] -ml-[320px] -mt-[320px] rounded-full opacity-0 transition-opacity duration-500" style="background: radial-gradient(circle, rgba(225, 29, 56, 0.08) 0%, rgba(225, 29, 56, 0.025) 40%, transparent 70%); will-change: transform;"></div>
+  </div>
+
+  <div class="relative z-10 min-h-screen flex flex-col">
+
+    <!-- Floating Rounded Rectangular Navbar -->
+    <div class="sticky top-0 z-50 pt-4 px-4 sm:px-6 pointer-events-none">
+      <header class="max-w-[1200px] mx-auto rounded-bar bg-panel/95 backdrop-blur-md border border-border-subtle px-4 sm:px-5 h-14 flex items-center justify-between gap-4 sm:gap-6 pointer-events-auto shadow-lg">
+        <a href="#" class="flex items-center gap-2.5 shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+          <div class="w-7 h-7 rounded-md bg-elevated border border-border-strong flex items-center justify-center relative">
+            <svg class="w-3.5 h-3.5 text-accent" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M5 6.5H19L6.5 17.5H19" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="w-1.5 h-1.5 rounded-full bg-live-red absolute -top-0.5 -right-0.5"></span>
+          </div>
+          <span class="text-[14px] font-semibold tracking-tight text-text-primary">ZLive Studio</span>
+        </a>
+
+        <nav aria-label="Navegación principal" class="hidden md:flex items-center gap-8 text-[13px] font-medium text-text-secondary">
+          <a href="#modos" class="hover:text-text-primary transition-colors rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">Vistas</a>
+          <a href="https://github.com/danieth-dev/zlive-studio" target="_blank" rel="noopener noreferrer" class="hover:text-text-primary transition-colors inline-flex items-center gap-1 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+            <span>GitHub</span>
+            <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M7 17L17 7M17 7H9M17 7V15" />
+            </svg>
+          </a>
+        </nav>
+
+        <a href="https://github.com/danieth-dev/zlive-studio/releases/latest" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-dock bg-accent hover:bg-accent-hover text-white text-[13px] font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+          <span>Descargar</span>
+        </a>
+      </header>
+    </div>
+
+    <main class="flex-1">
+      <!-- Section 1: Hero (Tightened Above-the-Fold, Aligned 1200px Centerpiece) -->
+      <section class="pt-10 pb-16 px-4 sm:px-6">
+        <div class="max-w-[1200px] mx-auto flex flex-col items-center text-center gap-4">
+          <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-panel border border-border-subtle text-[12px] font-mono text-text-secondary">
+            <span class="w-1.5 h-1.5 rounded-full bg-ok-green"></span>
+            <span>Open Source · GPL-3.0 · Windows 11</span>
+          </div>
+
+          <h1 class="max-w-[820px] mx-auto flex flex-col items-center text-center gap-1.5 tracking-tight text-balance">
+            <span class="text-xl sm:text-2xl lg:text-[34px] leading-snug font-semibold text-text-secondary">
+              <span class="blur-word" style="animation-delay: 60ms;">Hecho</span>
+              <span class="blur-word" style="animation-delay: 140ms;">para</span>
+              <span class="blur-word" style="animation-delay: 220ms;">ti.</span>
+            </span>
+            <span class="text-3xl sm:text-5xl lg:text-[56px] leading-[1.12] font-bold text-text-primary">
+              <span class="blur-word" style="animation-delay: 380ms;">Transmite</span>
+              <span class="blur-word" style="animation-delay: 470ms;">y</span>
+              <span class="blur-word" style="animation-delay: 560ms;">disfruta.</span>
+            </span>
+          </h1>
+
+          <p class="max-w-[600px] text-[15px] sm:text-[17px] leading-relaxed text-text-secondary text-pretty">
+            Un estudio nativo para Windows 11 en Rust.
+          </p>
+
+          <div class="flex flex-wrap items-center justify-center gap-3 pt-1">
+            <a href="https://github.com/danieth-dev/zlive-studio/releases/latest" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-2 px-5 py-2.5 rounded-dock bg-accent hover:bg-accent-hover text-white text-[14px] font-semibold transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 4v11m0 0l-4-4m4 4l4-4M4 19h16" />
+              </svg>
+              <span>Descargar para Windows 11</span>
+            </a>
+            <a href="https://github.com/danieth-dev/zlive-studio" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-2 px-5 py-2.5 rounded-dock bg-elevated hover:bg-hover border border-border-strong text-text-primary text-[14px] font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+              <svg class="w-4 h-4 text-text-secondary" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <path fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z" />
+              </svg>
+              <span>Ver en GitHub</span>
+            </a>
+            <a href="https://ko-fi.com/danieth" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-dock text-text-secondary hover:text-text-primary text-[14px] font-medium transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+              <svg class="w-4 h-4 text-accent-text" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M18 8h1a4 4 0 010 8h-1M2 8h16v9a4 4 0 01-4 4H6a4 4 0 01-4-4V8z" />
+              </svg>
+              <span>Apoyar en Ko-fi</span>
+            </a>
+          </div>
+
+          <!-- Aligned 1200px Real UI Centerpiece -->
+          <div class="w-full max-w-[1200px] mt-4">
+            <div class="rounded-bar bg-panel border border-border-strong p-1.5 shadow-2xl">
+              <img src="./images/zlive-view-doble.png" width="1920" height="1033" alt="ZLive Studio con Lienzo Dual 16:9 y 9:16, Mezclador WASAPI horizontal y Multistream" class="w-full h-auto block rounded-dock" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 2: Snappy Scroll-Driven View Mode Showcase (Sticky Stage) -->
+      <section id="modos" class="scroll-mt-20 relative lg:min-h-[200vh] px-4 sm:px-6">
+        <!-- Sticky Central Stage -->
+        <div id="modos-stage" class="lg:sticky lg:top-20 py-10 z-10 transition-[opacity,filter,transform] duration-300 ease-out will-change-[opacity,filter,transform]">
+          <div class="max-w-[1200px] mx-auto flex flex-col gap-6">
+            <!-- Top Bar: Heading + Floating Mode Pill -->
+            <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4 sm:gap-6">
+              <div class="flex flex-col gap-1">
+                <h2 class="text-2xl sm:text-[28px] leading-tight font-bold tracking-tight text-text-primary">
+                  Tres vistas, un mismo ritmo
+                </h2>
+                <p id="showcase-desc" class="text-[14px] sm:text-[15px] leading-relaxed text-text-secondary">
+                  Emite y graba ambos formatos a la vez desde un solo lienzo.
+                </p>
+              </div>
+
+              <!-- Segmented Mode Switcher (#24242C active) -->
+              <div role="tablist" aria-label="Modos de vista de ZLive Studio" class="inline-flex items-center p-1 rounded-dock bg-card border border-border-subtle self-start md:self-auto shrink-0">
+                <button type="button" role="tab" aria-selected="true" tabindex="0" data-mode-btn="0" class="px-3.5 sm:px-4 py-1.5 rounded-md bg-segment-active text-text-primary text-[13px] font-medium transition-colors inline-flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+                  <span class="w-1.5 h-1.5 rounded-full bg-accent" data-mode-dot="0"></span>
+                  <span>Doble</span>
+                </button>
+                <button type="button" role="tab" aria-selected="false" tabindex="-1" data-mode-btn="1" class="px-3.5 sm:px-4 py-1.5 rounded-md text-text-secondary hover:text-text-primary text-[13px] font-medium transition-colors inline-flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+                  <span class="w-1.5 h-1.5 rounded-full bg-accent hidden" data-mode-dot="1"></span>
+                  <span>Horizontal</span>
+                </button>
+                <button type="button" role="tab" aria-selected="false" tabindex="-1" data-mode-btn="2" class="px-3.5 sm:px-4 py-1.5 rounded-md text-text-secondary hover:text-text-primary text-[13px] font-medium transition-colors inline-flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+                  <span class="w-1.5 h-1.5 rounded-full bg-accent hidden" data-mode-dot="2"></span>
+                  <span>Vertical</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Stage Grid: 3 Clickable Chapters + Real Screenshot Window -->
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <!-- Chapter Selectors + Subtle 3-Step Scroll Progress -->
+              <div class="lg:col-span-4 flex flex-col gap-3 order-2 lg:order-1">
+                <div class="flex items-center justify-between px-1 pb-1">
+                  <span id="showcase-step-label" class="font-mono text-[11px] text-text-secondary tabular-nums">01 / 03</span>
+                  <div class="flex items-center gap-1.5 w-28" aria-hidden="true">
+                    <span data-progress-bar="0" class="h-1 flex-1 rounded-full bg-accent transition-colors"></span>
+                    <span data-progress-bar="1" class="h-1 flex-1 rounded-full bg-border-subtle transition-colors"></span>
+                    <span data-progress-bar="2" class="h-1 flex-1 rounded-full bg-border-subtle transition-colors"></span>
+                  </div>
+                </div>
+
+                <button type="button" aria-pressed="true" data-chapter-card="0" class="text-left rounded-bar bg-panel border border-border-strong p-4 flex flex-col gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+                  <div class="flex items-center justify-between">
+                    <span class="text-[14px] font-semibold text-text-primary">Doble (16:9 + 9:16)</span>
+                    <span class="font-mono text-[11px] text-accent-text bg-accent-soft px-2 py-0.5 rounded" data-chapter-badge="0">Activo</span>
+                  </div>
+                  <p class="text-[13px] leading-relaxed text-text-secondary">
+                    Emite y graba ambos formatos a la vez desde un solo lienzo.
+                  </p>
+                  <div class="font-mono text-[11px] text-text-muted pt-0.5">
+                    Multistream · Grabación simultánea · Clips en RAM
+                  </div>
+                </button>
+
+                <button type="button" aria-pressed="false" data-chapter-card="1" class="text-left rounded-bar bg-card border border-border-subtle p-4 flex flex-col gap-2 transition-colors hover:bg-panel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+                  <div class="flex items-center justify-between">
+                    <span class="text-[14px] font-semibold text-text-primary">Horizontal (16:9)</span>
+                    <span class="font-mono text-[11px] text-text-secondary bg-elevated px-2 py-0.5 rounded hidden" data-chapter-badge="1">Activo</span>
+                  </div>
+                  <p class="text-[13px] leading-relaxed text-text-secondary">
+                    Lienzo panorámico 1920×1080 limpio para tus directos de siempre.
+                  </p>
+                  <div class="font-mono text-[11px] text-text-muted pt-0.5">
+                    Audio WASAPI por app · Pista NO VOD · 4 pistas
+                  </div>
+                </button>
+
+                <button type="button" aria-pressed="false" data-chapter-card="2" class="text-left rounded-bar bg-card border border-border-subtle p-4 flex flex-col gap-2 transition-colors hover:bg-panel focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+                  <div class="flex items-center justify-between">
+                    <span class="text-[14px] font-semibold text-text-primary">Vertical (9:16)</span>
+                    <span class="font-mono text-[11px] text-text-secondary bg-elevated px-2 py-0.5 rounded hidden" data-chapter-badge="2">Activo</span>
+                  </div>
+                  <p class="text-[13px] leading-relaxed text-text-secondary">
+                    Lienzo vertical 1080×1920 pensado para TikTok, Reels y Shorts.
+                  </p>
+                  <div class="font-mono text-[11px] text-text-muted pt-0.5">
+                    WGC zero-copy · Cero hooks anti-cheat · Chat TTS
+                  </div>
+                </button>
+              </div>
+
+              <!-- Screenshot Stage -->
+              <div class="lg:col-span-8 rounded-bar bg-panel border border-border-strong p-1.5 shadow-2xl order-1 lg:order-2">
+                <img id="showcase-img" src="./images/zlive-view-doble.png" width="1920" height="1033" alt="Doble (16:9 + 9:16) en ZLive Studio" class="w-full h-auto block rounded-dock transition-opacity duration-200 opacity-100" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Scroll Sentinels for IntersectionObserver -->
+        <div class="hidden lg:flex absolute inset-x-0 top-0 bottom-0 pointer-events-none flex-col" aria-hidden="true">
+          <div class="flex-1" data-scroll-sentinel="0"></div>
+          <div class="flex-1" data-scroll-sentinel="1"></div>
+          <div class="flex-1" data-scroll-sentinel="2"></div>
+        </div>
+      </section>
+
+      <!-- Section 3: Editorial Explanation (Appears After Views Fade) -->
+      <section id="que-tiene" class="scroll-mt-24 lg:-mt-[28vh] min-h-[calc(100vh-5.5rem)] pt-8 sm:pt-12 pb-24 px-4 sm:px-6 relative z-20">
+        <div class="w-full max-w-[680px] mx-auto flex flex-col gap-10">
+          <div class="reveal-item flex flex-col gap-2 text-center items-center">
+            <h2 class="text-2xl sm:text-[34px] leading-tight font-bold tracking-tight text-text-primary">
+              Pensado para el directo real
+            </h2>
+            <p class="text-[15px] sm:text-[16px] leading-relaxed text-text-secondary max-w-[540px]">
+              Todo lo que necesitas mientras estás en vivo, sin plugins ni configuraciones eternas.
+            </p>
+          </div>
+
+          <div class="flex flex-col gap-8">
+            <div class="reveal-item flex items-baseline gap-5">
+              <span class="w-7 shrink-0 font-mono text-[13px] text-accent-text">01</span>
+              <div class="flex flex-col gap-1">
+                <h3 class="text-[18px] sm:text-[20px] font-semibold text-text-primary">Horizontal y vertical a la vez</h3>
+                <p class="text-[15px] leading-relaxed text-text-secondary">Un solo lienzo para emitir y grabar en <span class="font-mono text-text-primary">16:9</span> y <span class="font-mono text-text-primary">9:16</span> al mismo tiempo, sin abrir dos programas.</p>
+              </div>
+            </div>
+
+            <div class="reveal-item flex items-baseline gap-5">
+              <span class="w-7 shrink-0 font-mono text-[13px] text-accent-text">02</span>
+              <div class="flex flex-col gap-1">
+                <h3 class="text-[18px] sm:text-[20px] font-semibold text-text-primary">Multistream sin cortes</h3>
+                <p class="text-[15px] leading-relaxed text-text-secondary">Transmite a Twitch, YouTube, Kick y TikTok a la vez, añadiendo o reconectando destinos en caliente sin tumbar el directo.</p>
+              </div>
+            </div>
+
+            <div class="reveal-item flex items-baseline gap-5">
+              <span class="w-7 shrink-0 font-mono text-[13px] text-accent-text">03</span>
+              <div class="flex flex-col gap-1">
+                <h3 class="text-[18px] sm:text-[20px] font-semibold text-text-primary">Audio separado y pista <span class="font-mono text-warn-amber">NO VOD</span></h3>
+                <p class="text-[15px] leading-relaxed text-text-secondary">Aísla juego, voz y música por aplicación con filtros integrados, excluye música del VOD de Twitch y graba hasta 4 pistas.</p>
+              </div>
+            </div>
+
+            <div class="reveal-item flex items-baseline gap-5">
+              <span class="w-7 shrink-0 font-mono text-[13px] text-accent-text">04</span>
+              <div class="flex flex-col gap-1">
+                <h3 class="text-[18px] sm:text-[20px] font-semibold text-text-primary">Sin tocar tus juegos, con clips y chat</h3>
+                <p class="text-[15px] leading-relaxed text-text-secondary">Captura nativa en Windows 11 cero conflictos con anti-cheat, clips instantáneos desde RAM y chat integrado con lectura por voz.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+  </div>
+
+  <script>
+    (function () {
+      var modes = [
+        {
+          src: './images/zlive-view-doble.png',
+          alt: 'Doble (16:9 + 9:16) en ZLive Studio',
+          desc: 'Emite y graba ambos formatos a la vez desde un solo lienzo.'
+        },
+        {
+          src: './images/zlive-view-horizontal.png',
+          alt: 'Horizontal (16:9) en ZLive Studio',
+          desc: 'Lienzo panorámico 1920×1080 limpio para tus directos de siempre.'
+        },
+        {
+          src: './images/zlive-view-vertical.png',
+          alt: 'Vertical (9:16) en ZLive Studio',
+          desc: 'Lienzo vertical 1080×1920 pensado para TikTok, Reels y Shorts.'
+        }
+      ];
+
+      modes.forEach(function (m) {
+        var preloaded = new Image();
+        preloaded.src = m.src;
+      });
+
+      var imgEl = document.getElementById('showcase-img');
+      var descEl = document.getElementById('showcase-desc');
+      var stepLabel = document.getElementById('showcase-step-label');
+      var modeBtns = document.querySelectorAll('[data-mode-btn]');
+      var modeDots = document.querySelectorAll('[data-mode-dot]');
+      var chapterCards = document.querySelectorAll('[data-chapter-card]');
+      var chapterBadges = document.querySelectorAll('[data-chapter-badge]');
+      var progressBars = document.querySelectorAll('[data-progress-bar]');
+      var sentinels = document.querySelectorAll('[data-scroll-sentinel]');
+      var activeIndex = 0;
+      var scrollLockTimer = null;
+      var isManualScrollLocked = false;
+      var prefersReducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      var cursorGlow = document.getElementById('cursor-glow');
+      if (cursorGlow && !prefersReducedMotion && window.matchMedia('(pointer: fine)').matches) {
+        var targetX = window.innerWidth * 0.5;
+        var targetY = window.innerHeight * 0.35;
+        var currentX = targetX;
+        var currentY = targetY;
+        var glowVisible = false;
+
+        window.addEventListener('pointermove', function (e) {
+          targetX = e.clientX;
+          targetY = e.clientY;
+          if (!glowVisible) {
+            glowVisible = true;
+            cursorGlow.classList.remove('opacity-0');
+            cursorGlow.classList.add('opacity-100');
+          }
+        }, { passive: true });
+
+        document.addEventListener('mouseleave', function () {
+          glowVisible = false;
+          cursorGlow.classList.remove('opacity-100');
+          cursorGlow.classList.add('opacity-0');
+        });
+
+        function tickGlow() {
+          currentX += (targetX - currentX) * 0.08;
+          currentY += (targetY - currentY) * 0.08;
+          cursorGlow.style.transform = 'translate3d(' + currentX.toFixed(1) + 'px, ' + currentY.toFixed(1) + 'px, 0)';
+          requestAnimationFrame(tickGlow);
+        }
+        requestAnimationFrame(tickGlow);
+      }
+
+      function updateUI(index) {
+        var mode = modes[index];
+        descEl.textContent = mode.desc;
+        if (stepLabel) {
+          stepLabel.textContent = '0' + (index + 1) + ' / 03';
+        }
+
+        if (prefersReducedMotion) {
+          imgEl.src = mode.src;
+          imgEl.alt = mode.alt;
+        } else {
+          imgEl.classList.remove('opacity-100');
+          imgEl.classList.add('opacity-50');
+          imgEl.src = mode.src;
+          imgEl.alt = mode.alt;
+          requestAnimationFrame(function () {
+            imgEl.classList.remove('opacity-50');
+            imgEl.classList.add('opacity-100');
+          });
+        }
+
+        modeBtns.forEach(function (btn, i) {
+          var isSelected = i === index;
+          btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+          btn.setAttribute('tabindex', isSelected ? '0' : '-1');
+          btn.classList.toggle('bg-segment-active', isSelected);
+          btn.classList.toggle('text-text-primary', isSelected);
+          btn.classList.toggle('text-text-secondary', !isSelected);
+        });
+
+        modeDots.forEach(function (dot, i) {
+          dot.classList.toggle('hidden', i !== index);
+        });
+
+        chapterCards.forEach(function (card, i) {
+          var isSelected = i === index;
+          card.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+          card.classList.toggle('bg-panel', isSelected);
+          card.classList.toggle('border-border-strong', isSelected);
+          card.classList.toggle('bg-card', !isSelected);
+          card.classList.toggle('border-border-subtle', !isSelected);
+        });
+
+        chapterBadges.forEach(function (badge, i) {
+          badge.classList.toggle('hidden', i !== index);
+        });
+
+        progressBars.forEach(function (bar, i) {
+          var isSelected = i === index;
+          bar.classList.toggle('bg-accent', isSelected);
+          bar.classList.toggle('bg-border-subtle', !isSelected);
+        });
+      }
+
+      function setMode(index, fromManualClick) {
+        if (fromManualClick) {
+          isManualScrollLocked = true;
+          clearTimeout(scrollLockTimer);
+          scrollLockTimer = setTimeout(function () {
+            isManualScrollLocked = false;
+          }, 750);
+          if (sentinels[index] && window.innerWidth >= 1024) {
+            sentinels[index].scrollIntoView({
+              behavior: prefersReducedMotion ? 'auto' : 'smooth',
+              block: 'center'
+            });
+          }
+        }
+        if (index === activeIndex) return;
+        activeIndex = index;
+        updateUI(index);
+      }
+
+      modeBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          setMode(Number(btn.getAttribute('data-mode-btn')), true);
+        });
+        btn.addEventListener('keydown', function (e) {
+          var current = Number(btn.getAttribute('data-mode-btn'));
+          var next = null;
+          if (e.key === 'ArrowRight') next = (current + 1) % modes.length;
+          else if (e.key === 'ArrowLeft') next = (current - 1 + modes.length) % modes.length;
+          else if (e.key === 'Home') next = 0;
+          else if (e.key === 'End') next = modes.length - 1;
+          if (next !== null) {
+            e.preventDefault();
+            setMode(next, true);
+            modeBtns[next].focus();
+          }
+        });
+      });
+
+      chapterCards.forEach(function (card) {
+        card.addEventListener('click', function () {
+          setMode(Number(card.getAttribute('data-chapter-card')), true);
+        });
+      });
+
+      var modosSection = document.getElementById('modos');
+      var modosStage = document.getElementById('modos-stage');
+
+      function handleShowcaseScroll() {
+        if (!modosSection || !modosStage || window.innerWidth < 1024) {
+          if (modosStage) {
+            modosStage.style.opacity = '';
+            modosStage.style.filter = '';
+            modosStage.style.transform = '';
+          }
+          return;
+        }
+        var rect = modosSection.getBoundingClientRect();
+        var scrollable = Math.max(1, modosSection.offsetHeight - window.innerHeight);
+        var scrolled = Math.min(Math.max(-rect.top, 0), scrollable);
+        var progress = scrolled / scrollable;
+
+        if (!isManualScrollLocked) {
+          var nextIdx = progress < 0.31 ? 0 : (progress < 0.62 ? 1 : 2);
+          setMode(nextIdx, false);
+        }
+
+        if (!prefersReducedMotion && progress > 0.84) {
+          var fadeT = Math.min((progress - 0.84) / 0.16, 1);
+          modosStage.style.opacity = String(1 - fadeT * 0.92);
+          modosStage.style.filter = 'blur(' + (fadeT * 10).toFixed(1) + 'px)';
+          modosStage.style.transform = 'translateY(' + (-fadeT * 24).toFixed(1) + 'px)';
+        } else {
+          modosStage.style.opacity = '1';
+          modosStage.style.filter = 'blur(0px)';
+          modosStage.style.transform = 'translateY(0px)';
+        }
+      }
+
+      window.addEventListener('scroll', handleShowcaseScroll, { passive: true });
+      window.addEventListener('resize', handleShowcaseScroll, { passive: true });
+
+      var revealItems = document.querySelectorAll('.reveal-item');
+      if ('IntersectionObserver' in window && revealItems.length) {
+        var revealObs = new IntersectionObserver(
+          function (entries) {
+            entries.forEach(function (entry) {
+              if (entry.isIntersecting) {
+                entry.target.classList.add('is-visible');
+                revealObs.unobserve(entry.target);
+              }
+            });
+          },
+          { threshold: 0.15 }
+        );
+        revealItems.forEach(function (el) {
+          revealObs.observe(el);
+        });
+      } else {
+        revealItems.forEach(function (el) {
+          el.classList.add('is-visible');
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

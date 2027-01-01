@@ -324,8 +324,10 @@ impl RtmpClient {
             ("videoFunction".to_string(), Amf0Value::Number(1.0)),
         ];
         let mut fourcc_list = Vec::new();
-        if meta.codec == VideoCodec::Hevc {
-            fourcc_list.push(Amf0Value::String("hvc1".to_string()));
+        match meta.codec {
+            VideoCodec::H264 => {}
+            VideoCodec::Hevc => fourcc_list.push(Amf0Value::String("hvc1".to_string())),
+            VideoCodec::Av1 => fourcc_list.push(Amf0Value::String("av01".to_string())),
         }
         if meta.vod_track_enabled {
             fourcc_list.push(Amf0Value::String("mp4a".to_string()));

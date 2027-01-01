@@ -6,7 +6,9 @@ use anyhow::{Context, Result, anyhow};
 use zlive_audio::{AAC_FRAME_SAMPLES, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 use zlive_core::VideoCodec;
 
-use crate::nalu::{annex_b_to_mp4_sample, build_avcc_from_annex_b, build_hvcc_from_annex_b};
+use crate::nalu::{
+    annex_b_to_mp4_sample, build_av1c_from_obus, build_avcc_from_annex_b, build_hvcc_from_annex_b,
+};
 
 const VIDEO_TIMESCALE: u32 = 90_000;
 const AUDIO_TIMESCALE: u32 = AUDIO_SAMPLE_RATE;
@@ -131,6 +133,8 @@ impl Fmp4Writer {
                     .ok_or_else(|| anyhow!("Initial H.264 IDR missing SPS/PPS for avcC"))?,
                 VideoCodec::Hevc => build_hvcc_from_annex_b(annex_b)
                     .ok_or_else(|| anyhow!("Initial HEVC IDR missing VPS/SPS/PPS for hvcC"))?,
+                VideoCodec::Av1 => build_av1c_from_obus(annex_b)
+                    .ok_or_else(|| anyhow!("Initial AV1 keyframe missing Sequence Header for av1C"))?,
             };
             self.write_init_segment(&codec_config)?;
             self.header_written = true;
@@ -312,6 +316,7 @@ impl Fmp4Writer {
                             let (sample_tag, cfg_tag) = match self.codec {
                                 VideoCodec::H264 => (b"avc1", b"avcC"),
                                 VideoCodec::Hevc => (b"hvc1", b"hvcC"),
+                                VideoCodec::Av1 => (b"av01", b"av1C"),
                             };
                             stsd.extend_from_slice(&make_box(sample_tag, |entry| {
                                 entry.extend_from_slice(&[0u8; 6]);

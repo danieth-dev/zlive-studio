@@ -117,10 +117,7 @@ impl StudioUiState {
                 signals.toggle_streaming = true;
             }
 
-            let codec_tag = match config.record_profile.codec {
-                VideoCodec::H264 => "H.264",
-                VideoCodec::Hevc => "HEVC",
-            };
+            let codec_tag = config.record_profile.codec.short_label();
             let canvases = config
                 .record_profile
                 .canvas_mode

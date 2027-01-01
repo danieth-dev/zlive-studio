@@ -14,8 +14,10 @@ use crate::flv::{
     build_audio_sequence_header, build_video_frame_from_annex_b,
     build_video_sequence_header_from_annex_b,
 };
+use crate::mpegts::MpegTsMuxer;
 use crate::rtmp::{PublishMetadata, RtmpClient};
-use crate::url::ParsedRtmpUrl;
+use crate::srt::SrtClient;
+use crate::url::StreamTargetUrl;
 
 /// Maximum queued video frames per destination before GOP-aware backpressure drops frames (1.0s @ 60fps).
 /// Keeps live stream latency tightly bounded without accumulating silent delay on uplink hiccups.
@@ -91,13 +93,16 @@ pub struct StreamStartConfig {
 enum QueuedPacket {
     Video {
         timestamp_ms: u32,
+        pts_ms: u32,
         is_keyframe: bool,
         seq_header: Option<Arc<Vec<u8>>>,
         payload: Arc<Vec<u8>>,
+        raw_annex_b: Arc<[u8]>,
     },
     Audio {
         timestamp_ms: u32,
         payload: Arc<Vec<u8>>,
+        raw_aac: Arc<[u8]>,
     },
 }
 
@@ -128,12 +133,15 @@ impl PacketQueue {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_video(
         &self,
         timestamp_ms: u32,
+        pts_ms: u32,
         is_keyframe: bool,
         seq_header: Option<Arc<Vec<u8>>>,
         payload: Arc<Vec<u8>>,
+        raw_annex_b: Arc<[u8]>,
         dropped_counter: &AtomicU64,
     ) {
         let Ok(mut q) = self.inner.lock() else {
@@ -176,15 +184,17 @@ impl PacketQueue {
 
         q.packets.push_back(QueuedPacket::Video {
             timestamp_ms,
+            pts_ms,
             is_keyframe,
             seq_header,
             payload,
+            raw_annex_b,
         });
         q.video_count += 1;
         self.cv.notify_one();
     }
 
-    fn push_audio(&self, timestamp_ms: u32, payload: Arc<Vec<u8>>) {
+    fn push_audio(&self, timestamp_ms: u32, payload: Arc<Vec<u8>>, raw_aac: Arc<[u8]>) {
         let Ok(mut q) = self.inner.lock() else {
             return;
         };
@@ -205,6 +215,7 @@ impl PacketQueue {
         q.packets.push_back(QueuedPacket::Audio {
             timestamp_ms,
             payload,
+            raw_aac,
         });
         q.audio_count += 1;
         self.cv.notify_one();
@@ -460,17 +471,23 @@ impl MultistreamManager {
                             let ts_ms = (pkt.pts_100ns.max(0) / 10_000) as u32;
                             if pkt.track_index == 0 {
                                 let flv = Arc::new(build_audio_frame(&pkt.data));
+                                let raw_aac: Arc<[u8]> = Arc::from(pkt.data.as_slice());
                                 if let Ok(qs) = a_queues.read() {
                                     for (_, q, _) in qs.iter() {
-                                        q.push_audio(ts_ms, Arc::clone(&flv));
+                                        q.push_audio(ts_ms, Arc::clone(&flv), Arc::clone(&raw_aac));
                                     }
                                 }
                             } else if pkt.track_index == 1 {
                                 let flv = Arc::new(build_audio_multitrack_frame(1, &pkt.data));
+                                let empty_aac: Arc<[u8]> = Arc::from([]);
                                 if let Ok(qs) = a_queues.read() {
                                     for (_, q, vod_enabled) in qs.iter() {
                                         if *vod_enabled {
-                                            q.push_audio(ts_ms, Arc::clone(&flv));
+                                            q.push_audio(
+                                                ts_ms,
+                                                Arc::clone(&flv),
+                                                Arc::clone(&empty_aac),
+                                            );
                                         }
                                     }
                                 }
@@ -651,6 +668,7 @@ impl MultistreamManager {
         };
 
         let ts_ms = (pkt.dts_100ns.max(0) / 10_000) as u32;
+        let pts_ms = (pkt.pts_100ns.max(0) / 10_000) as u32;
         let payload = Arc::new(flv_frame);
         let seq_header = self.video_seq_headers.get(&canvas).cloned();
 
@@ -658,9 +676,11 @@ impl MultistreamManager {
             if w.canvas == canvas {
                 w.queue.push_video(
                     ts_ms,
+                    pts_ms,
                     pkt.is_keyframe,
                     seq_header.clone(),
                     Arc::clone(&payload),
+                    Arc::clone(&pkt.annex_b),
                     &w.shared.dropped_frames,
                 );
             }
@@ -743,10 +763,10 @@ fn destination_worker_loop(
     stop: Arc<AtomicBool>,
     wake_signal: Arc<(Mutex<u64>, Condvar)>,
 ) {
-    let parsed = match ParsedRtmpUrl::parse_destination(&dest) {
+    let parsed = match StreamTargetUrl::parse_destination(&dest) {
         Ok(p) => p,
         Err(err) => {
-            warn!(dest = %dest.name, "Invalid RTMP destination config: {err:#}");
+            warn!(dest = %dest.name, "Invalid stream destination config: {err:#}");
             shared.set_error(Some(err.to_string()));
             shared.set_state(DestinationConnectionState::Error);
             return;
@@ -763,47 +783,85 @@ fn destination_worker_loop(
             shared.set_state(DestinationConnectionState::Reconnecting);
         }
 
-        match RtmpClient::connect_and_publish(&parsed, &meta) {
-            Ok(mut client) => {
-                info!(
-                    dest = %dest.name,
-                    canvas = ?dest.canvas,
-                    tc_url = %parsed.tc_url,
-                    "RTMP destination live"
-                );
-                backoff_secs = 1;
-                attempt = 0;
-                shared.reconnect_attempts.store(0, Ordering::Relaxed);
-                shared.set_error(None);
-                shared.set_state(DestinationConnectionState::Live);
+        match &parsed {
+            StreamTargetUrl::Rtmp(rtmp_url) => match RtmpClient::connect_and_publish(rtmp_url, &meta)
+            {
+                Ok(mut client) => {
+                    info!(
+                        dest = %dest.name,
+                        canvas = ?dest.canvas,
+                        tc_url = %rtmp_url.tc_url,
+                        "RTMP destination live"
+                    );
+                    backoff_secs = 1;
+                    attempt = 0;
+                    shared.reconnect_attempts.store(0, Ordering::Relaxed);
+                    shared.set_error(None);
+                    shared.set_state(DestinationConnectionState::Live);
 
-                // Drop stale queued frames & request an immediate IDR so viewers see video right away.
-                queue.clear_stale_media();
-                keyframe_req.store(true, Ordering::Release);
+                    queue.clear_stale_media();
+                    keyframe_req.store(true, Ordering::Release);
 
-                let session_res = run_live_session(
-                    &mut client,
-                    &audio_seq_header,
-                    vod_audio_seq_header.as_deref().map(|v| v.as_slice()),
-                    &queue,
-                    &shared,
-                    &stop,
-                );
+                    let session_res = run_live_session(
+                        &mut client,
+                        &audio_seq_header,
+                        vod_audio_seq_header.as_deref().map(|v| v.as_slice()),
+                        &queue,
+                        &shared,
+                        &stop,
+                    );
 
-                if stop.load(Ordering::Relaxed) {
-                    client.shutdown_graceful(&parsed.stream_key);
-                    break;
+                    if stop.load(Ordering::Relaxed) {
+                        client.shutdown_graceful(&rtmp_url.stream_key);
+                        break;
+                    }
+
+                    if let Err(err) = session_res {
+                        warn!(dest = %dest.name, "RTMP session dropped: {err:#}");
+                        shared.set_error(Some(err.to_string()));
+                    }
                 }
-
-                if let Err(err) = session_res {
-                    warn!(dest = %dest.name, "RTMP session dropped: {err:#}");
+                Err(err) => {
+                    warn!(dest = %dest.name, attempt, "RTMP connect failed: {err:#}");
                     shared.set_error(Some(err.to_string()));
                 }
-            }
-            Err(err) => {
-                warn!(dest = %dest.name, attempt, "RTMP connect failed: {err:#}");
-                shared.set_error(Some(err.to_string()));
-            }
+            },
+            StreamTargetUrl::Srt(srt_url) => match SrtClient::connect(srt_url) {
+                Ok(mut client) => {
+                    info!(
+                        dest = %dest.name,
+                        canvas = ?dest.canvas,
+                        host = %srt_url.host,
+                        port = srt_url.port,
+                        "SRT destination live"
+                    );
+                    backoff_secs = 1;
+                    attempt = 0;
+                    shared.reconnect_attempts.store(0, Ordering::Relaxed);
+                    shared.set_error(None);
+                    shared.set_state(DestinationConnectionState::Live);
+
+                    queue.clear_stale_media();
+                    keyframe_req.store(true, Ordering::Release);
+
+                    let session_res =
+                        run_srt_live_session(&mut client, meta.codec, &queue, &shared, &stop);
+
+                    if stop.load(Ordering::Relaxed) {
+                        client.shutdown();
+                        break;
+                    }
+
+                    if let Err(err) = session_res {
+                        warn!(dest = %dest.name, "SRT session dropped: {err:#}");
+                        shared.set_error(Some(err.to_string()));
+                    }
+                }
+                Err(err) => {
+                    warn!(dest = %dest.name, attempt, "SRT connect failed: {err:#}");
+                    shared.set_error(Some(err.to_string()));
+                }
+            },
         }
 
         if stop.load(Ordering::Relaxed) {
@@ -877,9 +935,11 @@ fn run_live_session(
         match pkt {
             QueuedPacket::Video {
                 timestamp_ms,
+                pts_ms: _,
                 is_keyframe,
                 seq_header,
                 payload,
+                raw_annex_b: _,
             } => {
                 if !sent_video_seq {
                     if !is_keyframe {
@@ -906,6 +966,7 @@ fn run_live_session(
             QueuedPacket::Audio {
                 timestamp_ms,
                 payload,
+                raw_aac: _,
             } => {
                 // Hold audio until the first video keyframe anchors the session timeline.
                 let Some(base) = base_ts_ms else {
@@ -955,9 +1016,109 @@ fn run_live_session(
     Ok(())
 }
 
+fn run_srt_live_session(
+    client: &mut SrtClient,
+    codec: VideoCodec,
+    queue: &PacketQueue,
+    shared: &SharedDestState,
+    stop: &AtomicBool,
+) -> anyhow::Result<()> {
+    let mut muxer = MpegTsMuxer::new(codec);
+    let mut ts_buf = Vec::with_capacity(8192);
+    let mut base_ts_ms: Option<u32> = None;
+    let mut bitrate_window: VecDeque<(Instant, usize)> = VecDeque::with_capacity(128);
+    let mut window_bytes = 0usize;
+    let mut last_bitrate_publish = Instant::now();
+
+    while !stop.load(Ordering::Relaxed) {
+        client.poll_control()?;
+
+        let Some(pkt) = queue.pop_wait(Duration::from_millis(20)) else {
+            continue;
+        };
+
+        let mut sent_bytes = 0usize;
+        match pkt {
+            QueuedPacket::Video {
+                timestamp_ms,
+                pts_ms,
+                is_keyframe,
+                raw_annex_b,
+                ..
+            } => {
+                if base_ts_ms.is_none() {
+                    if !is_keyframe {
+                        continue;
+                    }
+                    base_ts_ms = Some(timestamp_ms);
+                }
+                let base = base_ts_ms.unwrap_or(0);
+                let rel_dts = timestamp_ms.saturating_sub(base);
+                let rel_pts = pts_ms.saturating_sub(base).max(rel_dts);
+                ts_buf.clear();
+                muxer.mux_video(rel_pts, rel_dts, is_keyframe, &raw_annex_b, &mut ts_buf);
+                if !ts_buf.is_empty() {
+                    client.send_mpegts_chunk(&ts_buf)?;
+                    sent_bytes += ts_buf.len();
+                }
+            }
+            QueuedPacket::Audio {
+                timestamp_ms,
+                raw_aac,
+                ..
+            } => {
+                let Some(base) = base_ts_ms else {
+                    continue;
+                };
+                if raw_aac.is_empty() {
+                    continue;
+                }
+                let rel_ts = timestamp_ms.saturating_sub(base);
+                ts_buf.clear();
+                muxer.mux_audio(rel_ts, &raw_aac, &mut ts_buf);
+                if !ts_buf.is_empty() {
+                    client.send_mpegts_chunk(&ts_buf)?;
+                    sent_bytes += ts_buf.len();
+                }
+            }
+        }
+
+        if sent_bytes > 0 {
+            let now = Instant::now();
+            bitrate_window.push_back((now, sent_bytes));
+            window_bytes += sent_bytes;
+            let cutoff = now.checked_sub(Duration::from_secs(2)).unwrap_or(now);
+            while let Some(&(t, b)) = bitrate_window.front() {
+                if t < cutoff {
+                    bitrate_window.pop_front();
+                    window_bytes = window_bytes.saturating_sub(b);
+                } else {
+                    break;
+                }
+            }
+            if last_bitrate_publish.elapsed() >= Duration::from_millis(250) {
+                let span_secs = bitrate_window
+                    .front()
+                    .map(|(first_t, _)| now.duration_since(*first_t).as_secs_f64().max(0.25))
+                    .unwrap_or(1.0);
+                let kbps = ((window_bytes as f64 * 8.0) / 1000.0 / span_secs).round() as u32;
+                shared.bitrate_kbps.store(kbps, Ordering::Relaxed);
+                shared.rtt_ms.store(client.rtt_ms(), Ordering::Relaxed);
+                shared
+                    .queued_video_frames
+                    .store(queue.queued_video_frames(), Ordering::Relaxed);
+                last_bitrate_publish = now;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ParsedRtmpUrl;
     use crate::mock_server::MockRtmpServer;
     use zlive_core::PlatformKind;
 
@@ -1324,5 +1485,127 @@ mod tests {
             DestinationConnectionState::Live
         );
         drop(mgr);
+    }
+
+    #[test]
+    fn multistream_delivers_srt_mpegts_packets() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        server
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+
+        let received_ts = Arc::new(AtomicU32::new(0));
+        let received_ts_bg = Arc::clone(&received_ts);
+
+        let srv_join = thread::spawn(move || {
+            let mut buf = [0u8; 1500];
+            let mut handshakes = 0u32;
+            while handshakes < 2 {
+                let Ok((n, peer)) = server.recv_from(&mut buf) else {
+                    break;
+                };
+                if n >= 64 && (buf[0] & 0x80) != 0 {
+                    let htype = u32::from_be_bytes([buf[36], buf[37], buf[38], buf[39]]);
+                    let mut resp = vec![0u8; 64];
+                    resp[0] = 0x80; // Control Handshake
+                    resp[12..16].copy_from_slice(&0x5A4C_0001u32.to_be_bytes());
+                    resp[16..20].copy_from_slice(&5u32.to_be_bytes());
+                    resp[36..40].copy_from_slice(&htype.to_be_bytes());
+                    resp[40..44].copy_from_slice(&0xABCD_0001u32.to_be_bytes());
+                    resp[44..48].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+                    server.send_to(&resp, peer).unwrap();
+                    handshakes += 1;
+                }
+            }
+            for _ in 0..20 {
+                let Ok((n, _)) = server.recv_from(&mut buf) else {
+                    break;
+                };
+                if n > 16 && (buf[0] & 0x80) == 0 && buf[16] == 0x47 {
+                    received_ts_bg.fetch_add(1, Ordering::Relaxed);
+                    if received_ts_bg.load(Ordering::Relaxed) >= 2 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let dest = DestinationConfig {
+            id: "srt1".to_string(),
+            name: "SRT Local".to_string(),
+            platform: PlatformKind::Custom,
+            canvas: CanvasKind::Horizontal,
+            enabled: true,
+            server_url: format!("srt://127.0.0.1:{port}?latency=80"),
+            stream_key: "live_srt".to_string(),
+            twitch_bandwidth_test: false,
+            chat_channel: String::new(),
+        };
+
+        let (mut mgr, audio_tx) = MultistreamManager::start(StreamStartConfig {
+            destinations: vec![dest],
+            horizontal: Some(CanvasStreamSpec {
+                codec: VideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                bitrate_kbps: 6000,
+                initial_seq_headers_annex_b: sample_h264_idr(),
+            }),
+            vertical: None,
+            audio_bitrate_kbps: 160,
+            audio_specific_config: vec![0x11, 0x90],
+            vod_track_enabled: false,
+        })
+        .expect("start SRT MultistreamManager");
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            if mgr.stats().live_count == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(mgr.stats().live_count, 1);
+
+        let idr = EncodedVideoPacket {
+            codec: VideoCodec::H264,
+            pts_100ns: 0,
+            dts_100ns: 0,
+            duration_100ns: 166_667,
+            is_keyframe: true,
+            annex_b: Arc::from(sample_h264_idr()),
+        };
+        mgr.push_video(CanvasKind::Horizontal, &idr);
+        let pframe = EncodedVideoPacket {
+            codec: VideoCodec::H264,
+            pts_100ns: 166_667,
+            dts_100ns: 166_667,
+            duration_100ns: 166_667,
+            is_keyframe: false,
+            annex_b: Arc::from(sample_h264_pframe()),
+        };
+        mgr.push_video(CanvasKind::Horizontal, &pframe);
+        let _ = audio_tx.send(EncodedAudioPacket {
+            track_index: 0,
+            pts_100ns: 0,
+            duration_samples: 1024,
+            data: vec![0x21, 0x10, 0x04],
+        });
+
+        let wait_ts = Instant::now();
+        while wait_ts.elapsed() < Duration::from_secs(3) {
+            if received_ts.load(Ordering::Relaxed) >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            received_ts.load(Ordering::Relaxed) >= 2,
+            "expected at least 2 MPEG-TS SRT datagrams"
+        );
+        drop(mgr);
+        let _ = srv_join.join();
     }
 }

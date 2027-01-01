@@ -1,0 +1,42 @@
+tailwind.config = {
+  theme: {
+    extend: {
+      colors: {
+        canvas: '#070709',
+        card: '#0C0C0F',
+        panel: '#111114',
+        modal: '#141418',
+        elevated: '#18181D',
+        'row-selected': '#1F1518',
+        'segment-active': '#24242C',
+        hover: '#222229',
+        'border-subtle': '#222228',
+        'border-strong': '#34343E',
+        accent: '#E11D38',
+        'accent-hover': '#F43F5E',
+        'accent-soft': '#291015',
+        'accent-soft-hover': '#38141B',
+        'accent-text': '#FF8A9A',
+        'live-red': '#F53048',
+        'live-bg': '#2A0B11',
+        'ok-green': '#22C55E',
+        'ok-bg': '#0E2B1A',
+        'warn-amber': '#F59E0B',
+        'warn-bg': '#2E200A',
+        'game-cyan': '#38BDF8',
+        'text-primary': '#F4F4F6',
+        'text-secondary': '#A4A4B2',
+        'text-muted': '#7C7C8C',
+      },
+      fontFamily: {
+        sans: ['Inter', 'Segoe UI', 'system-ui', 'sans-serif'],
+        mono: ['JetBrains Mono', 'Cascadia Mono', 'Consolas', 'monospace'],
+      },
+      borderRadius: {
+        dock: '8px',
+        bar: '12px',
+        popover: '10px',
+      },
+    },
+  },
+};
