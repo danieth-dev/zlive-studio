@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256.00 256.00"><defs><linearGradient id="z" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#F9F9FB"/><stop offset="1" stop-color="#DFDEE3"/></linearGradient>
+<linearGradient id="r" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#FB374C"/><stop offset="1" stop-color="#E0182F"/></linearGradient>
+<linearGradient id="bg" x1="1" y1="0" x2="0" y2="1"><stop stop-color="#2D171E"/><stop offset=".55" stop-color="#131014"/><stop offset="1" stop-color="#0A0A0D"/></linearGradient>
+<linearGradient id="e" x1="1" y1="0" x2="0" y2=".8"><stop stop-color="#8A1C2C"/><stop offset=".6" stop-color="#5A1520" stop-opacity=".8"/><stop offset="1" stop-color="#2A0B11" stop-opacity=".4"/></linearGradient><linearGradient id="za" gradientUnits="userSpaceOnUse" x1="0" y1="62" x2="0" y2="204"><stop stop-color="#F9F9FB"/><stop offset="1" stop-color="#DFDEE3"/></linearGradient></defs><rect x="12.5" y="20" width="223" height="223" rx="33" fill="#2A2A34"/><rect x="20.5" y="28" width="207" height="207" rx="25" fill="url(#bg)"/>
+<rect x="23" y="30.5" width="202" height="202" rx="22.5" fill="none" stroke="url(#e)" stroke-width="5"/>
+<path d="M68.75 79.25H179.25L68.75 186.75H179.25" fill="none" stroke="url(#za)" stroke-width="33" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="206" cy="49.75" r="39.5" fill="#0B0A0D"/><circle cx="206" cy="49.75" r="28.75" fill="url(#r)"/></svg>

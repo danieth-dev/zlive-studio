@@ -9,11 +9,13 @@
   <meta property="og:description" content="Estudio de directo y grabación nativo para Windows 11 en Rust y Direct3D 11. Lienzo dual 16:9 + 9:16, multistream y mezclador WASAPI." />
   <meta property="og:image" content="https://danieth-dev.github.io/zlive-studio/images/zlive-view-doble.png" />
   <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="./brand/zlive-icono-16-32px.svg" />
+  <link rel="icon" href="./brand/zlive-app-icon.ico" sizes="any" />
   <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
   <script id="tailwind-config" src="./tailwind.config.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Jost:wght@500;600;700&display=swap" rel="stylesheet" />
   <style>
     [hidden] { display: none !important; }
     summary::-webkit-details-marker { display: none; }
@@ -115,14 +117,8 @@
     <!-- Floating Rounded Rectangular Glass Navbar -->
     <div class="sticky top-0 z-50 pt-3 sm:pt-4 px-4 sm:px-6 pointer-events-none">
       <header class="glass-nav max-w-[1200px] mx-auto rounded-bar px-4 sm:px-5 h-14 flex items-center justify-between gap-4 sm:gap-6 pointer-events-auto">
-        <a href="#" class="flex items-center gap-2.5 shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
-          <div class="w-7 h-7 rounded-md bg-elevated border border-border-strong flex items-center justify-center relative">
-            <svg class="w-3.5 h-3.5 text-accent" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path d="M5 6.5H19L6.5 17.5H19" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            <span class="w-1.5 h-1.5 rounded-full bg-live-red absolute -top-0.5 -right-0.5"></span>
-          </div>
-          <span class="text-[14px] font-semibold tracking-tight text-text-primary">ZLive Studio</span>
+        <a href="#" aria-label="ZLive Studio — Inicio" class="flex items-center px-1 shrink-0 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+          <img src="./brand/zlive-letras-compacto-oscuro.svg" alt="ZLive Studio" class="h-6 w-auto block" />
         </a>
 
         <nav aria-label="Navegación principal" class="hidden md:flex items-center gap-8 text-[13px] font-medium text-text-secondary">
@@ -151,7 +147,7 @@
             <span>Open Source · GPL-3.0 · Windows 11</span>
           </div>
 
-          <h1 class="max-w-[820px] mx-auto flex flex-col items-center text-center gap-1.5 tracking-tight text-balance">
+          <h1 class="font-display max-w-[820px] mx-auto flex flex-col items-center text-center gap-1.5 tracking-tight text-balance">
             <span class="text-xl sm:text-2xl lg:text-[34px] leading-snug font-semibold text-text-secondary">
               <span class="blur-word" style="animation-delay: 60ms;">Hecho</span>
               <span class="blur-word" style="animation-delay: 140ms;">para</span>
@@ -206,7 +202,7 @@
             <!-- Top Bar: Heading + Floating Mode Pill -->
             <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3 sm:gap-6">
               <div class="flex flex-col gap-1">
-                <h2 class="text-2xl sm:text-[28px] leading-tight font-bold tracking-tight text-text-primary">
+                <h2 class="font-display text-2xl sm:text-[28px] leading-tight font-bold tracking-tight text-text-primary">
                   Tres vistas, un mismo ritmo
                 </h2>
                 <p id="showcase-desc" class="text-[14px] sm:text-[15px] leading-relaxed text-text-secondary">
@@ -314,7 +310,7 @@
       <section id="que-tiene" class="scroll-mt-24 -mt-[22vh] lg:-mt-[28vh] pt-8 sm:pt-12 pb-16 px-4 sm:px-6 relative z-20">
         <div class="w-full max-w-[680px] mx-auto flex flex-col gap-10">
           <div class="reveal-item flex flex-col gap-2 text-center items-center">
-            <h2 class="text-2xl sm:text-[34px] leading-tight font-bold tracking-tight text-text-primary">
+            <h2 class="font-display text-2xl sm:text-[34px] leading-tight font-bold tracking-tight text-text-primary">
               Pensado para el streaming
             </h2>
             <p class="text-[15px] sm:text-[16px] leading-relaxed text-text-secondary max-w-[540px]">
@@ -369,7 +365,7 @@
       <!-- Section 4: Minimalist FAQ -->
       <section id="faq" class="scroll-mt-24 pt-6 pb-24 px-4 sm:px-6 relative z-20">
         <div class="w-full max-w-[680px] mx-auto flex flex-col gap-6">
-          <h2 class="reveal-item text-xl sm:text-[26px] font-bold tracking-tight text-text-primary text-center">
+          <h2 class="reveal-item font-display text-xl sm:text-[26px] font-bold tracking-tight text-text-primary text-center">
             Preguntas frecuentes
           </h2>
 
@@ -420,7 +416,7 @@
       <!-- Section 5: Creator Note -->
       <section id="historia" class="scroll-mt-24 pt-2 pb-24 px-4 sm:px-6 relative z-20">
         <div class="w-full max-w-[680px] mx-auto flex flex-col gap-4 reveal-item">
-          <h2 class="text-xl sm:text-[24px] font-bold tracking-tight text-text-primary">
+          <h2 class="font-display text-xl sm:text-[24px] font-bold tracking-tight text-text-primary">
             Por qué hice ZLive Studio
           </h2>
           <p class="text-[15px] leading-relaxed text-text-secondary">

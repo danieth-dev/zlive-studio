@@ -11,8 +11,8 @@ La fuente de verdad en código de los tokens y pruebas WCAG vive en [theme.rs](c
 ZLive Studio es una **consola de broadcast y grabación de alto rendimiento**, inspirada en lo mejor de **Meld Studio** (calma visual, tipografía clara, paneles limpios sin ruido) y **OBS Studio 31** (paneles acoplables/desacoplables, mezclador horizontal/vertical, control preciso en vivo).
 
 Principios rectores:
-1. **Escasez del rojo (Calm Red Scarcity):** Las superficies neutras son carbono mate estrictamente acromático (`#070709` → `#18181D`). El carmesí (`#E11D38`) y el rojo de emisión (`#F53048`) se reservan exclusivamente para estados activos, selección de lienzo/capa, tally ON-AIR/REC e identidad de marca. Nunca pintar fondos grandes, múltiples botones secundarios ni **líneas/barras rojas decorativas (ni horizontales en bordes superiores/inferiores ni rieles verticales laterales)** en ventanas, modales, pestañas, botones o filas.
-2. **Cero duplicación de controles:** Cada acción tiene un único hogar lógico. Si un control vive en la barra inferior del `Lienzo`, no se repite en el `Inspector`.
+1. **Escasez del rojo (Calm Red Scarcity):** Las superficies neutras son carbono mate estrictamente acromático (`#070709` → `#18181D`). El carmesí (`#E11D38`) y el rojo de emisión (`#F53048`) se reservan exclusivamente para estados activos, selección de lienzo/capa, tally ON-AIR/REC e identidad de marca. La identidad de marca sigue sus propias reglas (§6). Nunca pintar fondos grandes, múltiples botones secundarios ni **líneas/barras rojas decorativas (ni horizontales en bordes superiores/inferiores ni rieles verticales laterales)** en ventanas, modales, pestañas, botones o filas.
+2. **Cero duplicación de controles:** Cada acción tiene un único hogar lógico. Si un control vive en el `Lienzo`, no se repite en el `Inspector`.
 3. **Español natural, sin jerga técnica ni anglicismos innecesarios:** Usar términos claros para creadores (`Fuentes`, `Multistreams`, `Imagen`, `Nitidez`, `Recorte`) en lugar de tecnicismos crudos (`CAS Off`, `Reset Crop`, `Capas / Fuentes`). Explicar detalles técnicos solo en tooltips.
 4. **Cero solapamientos sobre el lienzo:** Las barras de acción, tiradores de recorte/escala y controles numéricos jamás tapan el área de video ni los tiradores inferiores de las capas.
 5. **Evidencia visual comprobable:** Ningún cambio de UI se considera terminado sin pasar `cargo clippy -- -D warnings`, `cargo test --workspace` y revisar visualmente las capturas generadas por `--selftest-ui`.
@@ -27,7 +27,7 @@ Todos los contrastes están validados por tests automáticos en `crates/zlive-ap
 | Token | Hex | Uso |
 | :--- | :--- | :--- |
 | `BG_CANVAS` | `#070709` | Fondo del escenario del lienzo y contenedores profundos |
-| `BG_CARD` | `#0C0C0F` | Barras de pestañas de docks, barra inferior del lienzo, pozos |
+| `BG_CARD` | `#0C0C0F` | Barras de pestañas de docks, pozos |
 | `BG_PANEL` | `#111114` | Paneles acoplables principales y barra superior |
 | `BG_MODAL` | `#141418` | Tarjetas de modales (`Ajustes`, `Configurar multistream`) |
 | `BG_ELEVATED` | `#18181D` | Filas, tarjetas internas, inputs y botones en reposo |
@@ -55,6 +55,8 @@ Todos los contrastes están validados por tests automáticos en `crates/zlive-ap
 | `GAME_CYAN` | `#38BDF8` | `Modo Juego`, estado `Conectando...` |
 
 ### Tipografía (WCAG verificado)
+Estas familias son las de la **interfaz**. Jost y Sofia Sans Extra Condensed se usan solo en materiales de marca (ver §6).
+
 - **Familias:** `Segoe UI` (regular), `Segoe UI Semibold` (`theme::semibold`), `Cascadia Mono` / `Consolas` (`theme::mono` para números, FPS, dB, px, bitrates y ratios `16:9` / `9:16`).
 - **Jerarquía de texto:**
   - `TEXT_PRIMARY` `#F4F4F6` (AAA sobre `BG_PANEL` y `BG_ELEVATED`)
@@ -72,7 +74,7 @@ Todos los contrastes están validados por tests automáticos en `crates/zlive-ap
 - **Una sola `×` unificada:** `.show_leaf_close_all_buttons(false)` y botón `×` limpio (`TEXT_MUTED` en reposo, `LIVE_RED` sobre `LIVE_BG` en hover) tanto en pestañas del dock como en ítems de listas y canales de audio.
 - **Renombrado inline por doble clic:** Sin iconos de lápiz; doble clic sobre el nombre en `Escenas`, `Fuentes` y canales de `Mezclador de Audio`, con guardado automático, check verde temporal (`1.5 s`), cancelación con `Escape` y resaltado difuminado sin bordes (`ACCENT_SOFT` + `Stroke::NONE` + `egui::Frame::NONE`).
 - **Sin encabezados redundantes:** Si la pestaña del dock ya dice `Escenas`, `Fuentes` o `Multistreams`, no repetir un título grande idéntico dentro del panel; usar una mini-barra contextual compacta con botones de solo icono `+` (sin texto `+ Nueva`, `+ Fuente`, `+ Añadir`, `+ App WASAPI`) y badges vectoriales de orientación (`CanvasHorizontal` / `CanvasVertical` sin texto `16:9`/`9:16`).
-- **Márgenes y centrado de estudio:** Barra superior flotante (`60 px` totales, margen exterior `10 px` izq/der, `8 px` arriba, `4 px` abajo, sin línea separadora) en rectángulo redondeado (`CornerRadius::same(12)`, `BG_PANEL`, `Stroke::NONE`, `Margin::symmetric(14, 7)`) con selector de vista centrado (`Doble | Horizontal | Vertical`); cada modo conserva su propio layout de paneles en memoria ($O(1)$ al cambiar) y en `studio.json` (`dock_layout` para `Doble` con 2 filas, `horizontal_dock_layout` para `Horizontal` con `Lienzo` superior al 59% y 5 paneles en fila inferior, y `vertical_dock_layout` para `Vertical` en 3 columnas con `Lienzo` a altura completa a la derecha); barra lateral derecha (`zlive_right_rail` de `56 px` totales y cajón desplegable `zlive_right_sidebar_drawer`) con el mismo lenguaje flotante (`CornerRadius::same(12)`, `BG_PANEL`, `Stroke::NONE`, sin línea separadora); margen exterior del área de docks de `10×8 px` (`main_surface_border_rounding = 8 px`), pestañas de `36 px` (`14×6 px`), cuerpo de paneles con `18×14 px` de aire interno, `32×24 px` alrededor del `Lienzo` con barra/ayuda inferior centrada y barras de scroll fijas y discretas de `3 px` (sin expansión blanca en hover; ocultas en el rack compacto de FX).
+- **Márgenes y centrado de estudio:** Barra superior flotante (`60 px` totales, margen exterior `10 px` izq/der, `8 px` arriba, `4 px` abajo, sin línea separadora) en rectángulo redondeado (`CornerRadius::same(12)`, `BG_PANEL`, `Stroke::NONE`, `Margin::symmetric(14, 7)`) con selector de vista centrado (`Doble | Horizontal | Vertical`); cada modo conserva su propio layout de paneles en memoria ($O(1)$ al cambiar) y en `studio.json` (`dock_layout` para `Doble` con 2 filas, `horizontal_dock_layout` para `Horizontal` con `Lienzo` superior al 59% y 5 paneles en fila inferior, y `vertical_dock_layout` para `Vertical` en 3 columnas con `Lienzo` a altura completa a la derecha); barra lateral derecha (`zlive_right_rail` de `56 px` totales y cajón desplegable `zlive_right_sidebar_drawer`) con el mismo lenguaje flotante (`CornerRadius::same(12)`, `BG_PANEL`, `Stroke::NONE`, sin línea separadora); margen exterior del área de docks de `10×8 px` (`main_surface_border_rounding = 8 px`), pestañas de `36 px` (`14×6 px`), cuerpo de paneles con `18×14 px` de aire interno, `32×24 px` alrededor del `Lienzo` y barras de scroll fijas y discretas de `3 px` (sin expansión blanca en hover; ocultas en el rack compacto de FX).
 - **Bloqueo de diseño y tamaños mínimos por panel (`clamp_dock_splits`):** Botón `Libre / Bloqueado` en la barra superior y menú `Paneles` con `Restablecer diseño`. Todos los divisores horizontales y verticales se limitan recursivamente según el tamaño mínimo legible de cada panel (`Escenas` 210×196, `Fuentes` 210×200, `Lienzo` 420×260, `Inspector` 260×240, `Mezclador de Audio` 380×330, `Multistream` 250×240, `Controles` 270×240, y máximo `44%` de alto para la fila inferior), impidiendo que ningún panel se comprima o solape sus controles.
 - **Presupuesto explícito de altura en tarjetas acotadas:** Todo control vertical nuevo añadido a una tarjeta de altura fija/acotada (como `Fuente ▾` en la tira de consola vertical) debe descontarse de su constante de presupuesto (`VERTICAL_STRIP_OVERHEAD_H`) y verificarse con aserción de límites (`strip_rect.bottom() <= pane_rect.bottom()`) en `ui_tests`.
 - **Escalas numéricas adaptativas y bloqueo de tipo en `Fuente ▾`:** Las escalas verticales (como el VU meter) adaptan su densidad de marcas a la altura disponible (`>= 11 px` por etiqueta), y el selector `Fuente ▾` de un canal existente muestra únicamente las fuentes de su propio `AudioSourceKind` sin permitir cambiar de categoría.
@@ -96,7 +98,7 @@ Todos los contrastes están validados por tests automáticos en `crates/zlive-ap
 - **Iconos vectoriales propios:** Usar siempre `icons::paint_icon` (`IconKind`) en lugar de emojis o caracteres Unicode inconsistentes.
 - **Sliders con etiquetas en español:** Reservar al menos `126 px` para valor numérico + etiqueta (`let sw = (ui.available_width() - 126.0).max(66.0);`) para evitar recortes en palabras como `Contraste` o `Saturación` a `1600×900`.
 - **Undo/Redo continuo:** Todo `DragValue` o `Slider` debe usar transacciones de `UndoStack` (`begin_transaction` / `commit_transaction`) para que un arrastre completo equivalga a un único `Ctrl+Z`.
-- **Popover flotante estilo Meld (*Floating Drill-down Popover*):** Superficie `BG_MODAL` con borde `BORDER_STRONG`, radio `10 px`, sombra suave, filas descriptivas (`icono + título semibold + descripción breve`), subvistas en línea con `←`, cierre con `Esc` o clic fuera (preservando `ComboBox` abiertos) y **orientación intuitiva mediante `smart_popover_placement`** desde el `Rect` exacto de cada botón disparador: abre hacia arriba en la mitad inferior o hacia abajo en la superior, y alinea su borde al lado del disparador (`prefer_right = true` para botones en la esquina derecha del panel, `prefer_right = false` para controles a la izquierda) sin invadir paneles vecinos ni salirse de pantalla. En subvistas de selección múltiple (como **Grupo de apps**), usar filas de altura cómoda (`≥ 32 px`) con *checkbox* visible, título legible primero (saneando selectores de variación Unicode) y `.exe` como texto secundario atenuado, microetiqueta clara para entrada manual de apps cerradas, y CTA centrado neutro en estado vacío reservando el relleno `ACCENT` solo cuando exista al menos un elemento seleccionado.
+- **Popover flotante estilo Meld (*Floating Drill-down Popover*):** Superficie `BG_MODAL` con borde `BORDER_STRONG`, radio `10 px`, sombra suave, filas descriptivas (`icono + título semibold + descripción breve`), subvistas en línea con `←`, cierre con `Esc` o clic fuera (preservando `ComboBox` abiertos) y **orientación intuitiva mediante `smart_popover_placement`** desde el `Rect` exacto de cada botón disparador: abre **debajo** del control (`trigger.bottom() + 6.0`) siempre que haya espacio, limitando el `max_height` de la `ScrollArea` a `avail_below`, y solo salta hacia arriba si el contenido no cabe, y alinea su borde al lado del disparador (`prefer_right = true` para botones en la esquina derecha del panel, `prefer_right = false` para controles a la izquierda) sin invadir paneles vecinos ni salirse de pantalla. En subvistas de selección múltiple (como **Grupo de apps**), usar filas de altura cómoda (`≥ 32 px`) con *checkbox* visible, título legible primero (saneando selectores de variación Unicode) y `.exe` como texto secundario atenuado, microetiqueta clara para entrada manual de apps cerradas, y CTA centrado neutro en estado vacío reservando el relleno `ACCENT` solo cuando exista al menos un elemento seleccionado.
 - **Tarjetas de ancho completo en modales:** Toda tarjeta interna (`egui::Frame`) dentro de un modal debe fijar `ui.set_min_width(card_inner_w)` para alinearse de extremo a extremo con el resto de controles del modal.
 
 ---
@@ -110,3 +112,43 @@ Antes de cerrar cualquier cambio en la interfaz:
    - Texto recortado o solapado.
    - Dobles bordes, dobles `×` o exceso de rojo.
    - Espaciado inconsistente o desalineación vertical en barras horizontales.
+
+---
+
+## 6. Marca
+
+Los archivos del kit de marca son la fuente de verdad: no redibujar, recolorear ni recomponer el logo o el icono a mano.
+
+### Logotipo
+- **ZLive** es un dibujo a medida (no es una fuente): trazo redondeado, `L` con inclinación suave que sigue a la `Z` y punto de grabación sobre la `i`.
+- **STUDIO** usa Sofia Sans Extra Condensed. Los títulos de materiales de marca usan Jost.
+
+### Composiciones
+| Composición | Uso |
+| :--- | :--- |
+| Horizontal (icono + logotipo) | Principal: web, README, `Acerca de` |
+| Apilada | Portadas y espacios cuadrados |
+| Solo letras | Donde el icono ya está presente o no cabe |
+| Compacta (sin `STUDIO`) | Por debajo de `48 px` de alto |
+| Icono solo | Ejecutable, barra de tareas, avatar |
+
+### Icono
+- **16 a 32 px:** dibujo de trazo grueso con borde carmesí (`zlive-icono-16-32px`).
+- **48 px o más:** dibujo ajustado, plano y sin borde carmesí (`zlive-icono`).
+- `zlive-app-icon.ico` ya combina ambos.
+- El borde carmesí del icono pequeño es identidad de marca, no una línea decorativa de interfaz.
+
+### Color
+| Elemento | Fondo oscuro | Fondo claro |
+| :--- | :--- | :--- |
+| `ZLive` | `#F4F4F6` | `#111114` |
+| `STUDIO` | `#A4A4B2` (`TEXT_SECONDARY`) | `#45454F` |
+| Punto de grabación | `#F53048` | `#E11D38` |
+
+Los colores de fondo claro son solo de marca; no se añaden a `theme.rs`. También hay versiones en un solo color (blanco y negro).
+
+### Reglas de uso
+- Un solo punto rojo por composición: con el icono, el punto de la `i` va en el color de las letras.
+- Dejar libre alrededor, como mínimo, el ancho de un trazo y medio.
+- No estirar, girar ni cambiar la inclinación de la `L`.
+- No añadir sombras, contornos ni degradados a las letras.

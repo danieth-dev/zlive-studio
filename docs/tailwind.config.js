@@ -29,6 +29,7 @@ tailwind.config = {
         'text-muted': '#7C7C8C',
       },
       fontFamily: {
+        display: ['Jost', 'Inter', 'Segoe UI', 'system-ui', 'sans-serif'],
         sans: ['Inter', 'Segoe UI', 'system-ui', 'sans-serif'],
         mono: ['JetBrains Mono', 'Cascadia Mono', 'Consolas', 'monospace'],
       },
