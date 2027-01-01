@@ -292,7 +292,7 @@
       </section>
 
       <!-- Section 3: Editorial Explanation (Appears After Views Fade) -->
-      <section id="que-tiene" class="scroll-mt-24 lg:-mt-[28vh] min-h-[calc(100vh-5.5rem)] pt-8 sm:pt-12 pb-24 px-4 sm:px-6 relative z-20">
+      <section id="que-tiene" class="scroll-mt-24 lg:-mt-[28vh] pt-8 sm:pt-12 pb-16 px-4 sm:px-6 relative z-20">
         <div class="w-full max-w-[680px] mx-auto flex flex-col gap-10">
           <div class="reveal-item flex flex-col gap-2 text-center items-center">
             <h2 class="text-2xl sm:text-[34px] leading-tight font-bold tracking-tight text-text-primary">
@@ -335,6 +335,65 @@
                 <p class="text-[15px] leading-relaxed text-text-secondary">Captura tus juegos de forma nativa en Windows 11 o versiones de Windows compatibles sin inyectar DLLs ni chocar con anti-cheats. Guarda clips instantáneos desde la RAM y sigue el chat de Twitch, YouTube y Kick dentro de la app, con lectura por voz (TTS).</p>
               </div>
             </div>
+
+            <div class="reveal-item flex items-baseline gap-5">
+              <span class="w-7 shrink-0 font-mono text-[13px] text-accent-text">05</span>
+              <div class="flex flex-col gap-1">
+                <h3 class="text-[18px] sm:text-[20px] font-semibold text-text-primary">Tu espacio, a tu manera</h3>
+                <p class="text-[15px] leading-relaxed text-text-secondary">Acomoda o bloquea cada panel a tu gusto dentro de un estudio limpio, sin menús interminables ni colores que distraigan.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 4: Minimalist FAQ -->
+      <section id="faq" class="scroll-mt-24 pt-6 pb-24 px-4 sm:px-6 relative z-20">
+        <div class="w-full max-w-[680px] mx-auto flex flex-col gap-6">
+          <h2 class="reveal-item text-xl sm:text-[26px] font-bold tracking-tight text-text-primary text-center">
+            Preguntas frecuentes
+          </h2>
+
+          <div class="flex flex-col divide-y divide-border-subtle">
+            <details class="reveal-item group py-4" open>
+              <summary class="flex items-center justify-between gap-4 cursor-pointer list-none text-[16px] font-semibold text-text-primary rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+                <span>¿Es gratis y de código abierto?</span>
+                <span class="font-mono text-text-secondary transition-transform duration-200 group-open:rotate-45">+</span>
+              </summary>
+              <p class="pt-2.5 text-[14px] sm:text-[15px] leading-relaxed text-text-secondary">
+                Sí, ZLive Studio es un software libre bajo licencia GNU GPL-3.0. No tiene suscripciones, marcas de agua ni funciones de pago.
+              </p>
+            </details>
+
+            <details class="reveal-item group py-4">
+              <summary class="flex items-center justify-between gap-4 cursor-pointer list-none text-[16px] font-semibold text-text-primary rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+                <span>¿Qué PC y tarjeta gráfica necesito?</span>
+                <span class="font-mono text-text-secondary transition-transform duration-200 group-open:rotate-45">+</span>
+              </summary>
+              <p class="pt-2.5 text-[14px] sm:text-[15px] leading-relaxed text-text-secondary">
+                Está optimizado para Windows 11 (64-bit) y tarjetas NVIDIA compatibles con NVENC. En Windows 10 actualizado puede funcionar, y para GPUs AMD o Intel incluye soporte experimental mediante Media Foundation H.264. Actualmente se desarrolla y prueba en un equipo con Windows 11 Pro, AMD Ryzen 5 5600G, 32 GB de RAM y NVIDIA GeForce RTX 2060 (12 GB).
+              </p>
+            </details>
+
+            <details class="reveal-item group py-4">
+              <summary class="flex items-center justify-between gap-4 cursor-pointer list-none text-[16px] font-semibold text-text-primary rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+                <span>¿Puede dar problemas con anti-cheats?</span>
+                <span class="font-mono text-text-secondary transition-transform duration-200 group-open:rotate-45">+</span>
+              </summary>
+              <p class="pt-2.5 text-[14px] sm:text-[15px] leading-relaxed text-text-secondary">
+                No. ZLive Studio captura juegos y ventanas usando la captura nativa de Windows (Windows Graphics Capture) sin inyectar DLLs ni usar hooks intrusivos.
+              </p>
+            </details>
+
+            <details class="reveal-item group py-4">
+              <summary class="flex items-center justify-between gap-4 cursor-pointer list-none text-[16px] font-semibold text-text-primary rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas">
+                <span>¿Dónde se guardan mis claves de transmisión?</span>
+                <span class="font-mono text-text-secondary transition-transform duration-200 group-open:rotate-45">+</span>
+              </summary>
+              <p class="pt-2.5 text-[14px] sm:text-[15px] leading-relaxed text-text-secondary">
+                Se guardan únicamente en tu equipo (en <code class="font-mono text-[13px] bg-elevated px-1.5 py-0.5 rounded text-text-primary">studio.json</code>), permanecen ocultas por defecto en la interfaz y nunca se escriben en los logs. Además, las conexiones RTMPS usan el cifrado TLS nativo de Windows.
+              </p>
+            </details>
           </div>
         </div>
       </section>
